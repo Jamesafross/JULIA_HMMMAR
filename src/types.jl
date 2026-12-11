@@ -61,6 +61,7 @@ A trained HMM. Field names follow the MATLAB `hmm` struct where possible.
 - `prior_*`: the corresponding priors.
 - `state[k]`: per-state observation model (`GaussianState`).
 - `Omega`: shared precision posterior for `:sharedfull`/`:shareddiag`.
+- `A`, `Amean`: PCA loadings and mean when `pca > 0` (`options.A` in MATLAB).
 """
 mutable struct HMM
     K::Int
@@ -77,6 +78,8 @@ mutable struct HMM
     Pi::Vector{Float64}
     state::Vector{GaussianState}
     Omega::Union{Nothing, PrecisionPosterior}
+    A::Union{Nothing, Matrix{Float64}}
+    Amean::Union{Nothing, Vector{Float64}}
 end
 
 function Base.show(io::IO, hmm::HMM)

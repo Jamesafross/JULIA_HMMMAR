@@ -184,9 +184,12 @@ function hmmmar(X, T, options::HMMOptions)
     rng = opts.rng
 
     best = nothing; bestfe = Inf
+    # As hmmmar_init.m: the random initial state time courses are made
+    # sticky in proportion to the segment length, not with DirichletDiag.
+    Dinit = min(median(Tv) / 10, 500)
     if opts.initrep > 0 && opts.initcyc > 0 && opts.K > 1
         for rep in 1:opts.initrep
-            G0 = initGamma_random(Tv, opts.K, opts.DirichletDiag; rng)
+            G0 = initGamma_random(Tv, opts.K, Dinit; rng)
             h = hmm_from_gamma(Xm, Tv, opts, G0)
             _, _, fe = hmmtrain!(h, Xm, Tv; cyc = opts.initcyc, verbose = false)
             opts.verbose && println("init rep $rep free energy = $(fe[end])")
@@ -195,7 +198,7 @@ function hmmmar(X, T, options::HMMOptions)
             end
         end
     else
-        G0 = initGamma_random(Tv, opts.K, opts.DirichletDiag; rng)
+        G0 = initGamma_random(Tv, opts.K, Dinit; rng)
         best = hmm_from_gamma(Xm, Tv, opts, G0)
     end
     hmm = best

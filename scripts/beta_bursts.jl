@@ -43,20 +43,31 @@ OUTPUT_PREFIX = splitext(DATA_FILE)[1] * "_bursts"
 # ----------------------------------------------------------------------------
 const FS_NAMES = ("fs", "Fs", "FS", "srate", "sampling_freq", "sampling_frequency", "fsample")
 
-isdatamatrix(v) = v isa AbstractMatrix{<:Real} && minimum(size(v)) >= 1 && maximum(size(v)) > 1
+isnumarray(v) = v isa AbstractArray{<:Real} && length(v) > 1
+
+describe(v) = v isa AbstractArray ? "$(join(size(v), " × ")) $(eltype(v))" : string(typeof(v))
 
 """Pick the data matrix and sampling frequency out of a dictionary of variables."""
 function from_variables(vars::AbstractDict, variable)
+    println("Variables in the file:")
+    for (k, v) in sort(collect(vars); by = first)
+        println("  ", rpad(k, 24), describe(v))
+    end
     if variable === nothing
-        candidates = [(k, v) for (k, v) in vars if isdatamatrix(v)]
-        isempty(candidates) && error("no numeric matrix found; variables are: $(collect(keys(vars)))")
+        candidates = [(k, v) for (k, v) in vars if isnumarray(v)]
+        isempty(candidates) && error("no numeric array found in the file")
         variable, _ = candidates[argmax([length(v) for (_, v) in candidates])]
-        length(candidates) > 1 && println("Several matrices in the file; using the largest, '$variable'. ",
-                                          "Pass a variable name to choose another.")
+        println("Using the largest numeric array, '$variable'. Pass a variable name as the ",
+                "third argument to choose another.")
     end
     haskey(vars, variable) || error("variable '$variable' not found; variables are: $(collect(keys(vars)))")
     data = vars[variable]
     data isa AbstractVector && (data = reshape(data, 1, :))
+    if !(data isa AbstractMatrix)
+        error("'$variable' is $(describe(data)); the pipeline needs a 2-D regions × time matrix. ",
+              "If it is epoched (regions × time × trials), concatenate the trials first, ",
+              "e.g. in MATLAB: data = reshape(data, size(data, 1), []).")
+    end
     fs = nothing
     for name in FS_NAMES
         if haskey(vars, name) && vars[name] isa Union{Real, AbstractArray{<:Real}} && length(vars[name]) == 1
@@ -115,11 +126,22 @@ function main()
     regions = REGIONS === :all ? axes(data, 1) : REGIONS
     @printf("%d regions × %d samples at %g Hz (%.1f s); %d thread(s)\n",
             size(data, 1), size(data, 2), fs, size(data, 2) / fs, Threads.nthreads())
+    size(data, 2) / fs < 10 && @warn "Less than 10 s of data: check the sampling frequency and orientation"
 
     res = hmm_burst_detect_and_stats(data, fs; new_fs = NEW_FS, trial_length = TRIAL_LENGTH,
                                      lags = LAGS, K = N_STATES, DirichletDiag = DIRICHLET_DIAG,
                                      gamma_thresh = GAMMA_THRESH, band = BETA_BAND,
                                      regions, seed = SEED, verbose = true)
+
+    println("\nPer region:")
+    @printf("%8s %8s %8s %10s %12s %10s %10s\n", "region", "states", "burst k", "corr", "dur (ms)", "rate (/s)", "in burst")
+    for r in eachindex(res.regions)
+        @printf("%8d %8d %8d %10.3f %12.1f %10.3f %9.1f%%\n", res.regions[r], res.n_states[r],
+                res.burst_state[r], res.corr_vals[r], res.burst_dur[r], res.burst_rate[r],
+                100 * res.burst_fo[r])
+    end
+    nc = count(res.collapsed)
+    nc > 0 && println("\n$nc region(s) collapsed to a single state and are left out of the summary.")
 
     println("\nAcross regions:")
     @printf("%-10s %14s %14s %14s %14s\n", "", "duration(ms)", "rate(/s)", "amplitude", "interval(ms)")
@@ -128,9 +150,9 @@ function main()
     end
 
     # Per-region table and summary statistics as CSV
-    header = ["region" "burst_state" "corr_with_envelope" "duration_ms" "rate_per_s" "amplitude" "interval_ms" "n_states"]
+    header = ["region" "burst_state" "corr_with_envelope" "duration_ms" "rate_per_s" "amplitude" "interval_ms" "fraction_in_burst" "n_states" "collapsed"]
     rows = hcat(res.regions, res.burst_state, res.corr_vals, res.burst_dur, res.burst_rate,
-                res.burst_amp, res.burst_interval, [h.K for h in res.hmm])
+                res.burst_amp, res.burst_interval, res.burst_fo, res.n_states, Int.(res.collapsed))
     writedlm(OUTPUT_PREFIX * "_regions.csv", vcat(header, rows), ',')
     writedlm(OUTPUT_PREFIX * "_stats.csv",
              vcat(["statistic" "duration_ms" "rate_per_s" "amplitude" "interval_ms"],
@@ -141,6 +163,7 @@ function main()
         "stats" => res.stats, "burst_dur" => res.burst_dur, "burst_rate" => res.burst_rate,
         "burst_amp" => res.burst_amp, "burst_interval" => res.burst_interval,
         "corr_vals" => res.corr_vals, "burst_state" => res.burst_state,
+        "burst_fo" => res.burst_fo, "n_states" => res.n_states, "collapsed" => Int.(res.collapsed),
         "burst_mask" => Matrix{Float64}(res.burst_mask), "envelope" => res.envelope,
         "fs" => res.fs, "T" => res.T, "regions" => collect(res.regions),
         "Gamma" => [res.Gamma[r] for r in eachindex(res.Gamma)])

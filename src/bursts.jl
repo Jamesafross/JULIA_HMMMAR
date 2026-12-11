@@ -163,7 +163,10 @@ Returns a NamedTuple with:
   columns duration, rate, amplitude, interval (`stat_rows`, `stat_cols` name
   them). `stats[:, 1:2]` is the 4 × 2 matrix of the MATLAB function.
 - per region: `burst_dur`, `burst_rate`, `burst_amp`, `burst_interval`,
-  `corr_vals`, `burst_state`;
+  `corr_vals`, `burst_state`, `burst_fo` (fraction of time in bursts),
+  `n_states` (states left after `dropstates`) and `collapsed` (regions whose
+  HMM ended with one state; their statistics are `NaN` and are left out of
+  `stats`);
 - `burst_mask` (regions × time), `Gamma` and `hmm` per region, `envelope`
   (regions × time), `fs` (the downsampled rate) and `T` (the dummy trials).
 
@@ -178,6 +181,11 @@ function hmm_burst_detect_and_stats(data::AbstractMatrix, fs::Real;
         regions = axes(data, 1), seed::Integer = 1, threaded::Bool = true,
         verbose::Bool = true, hmm_options::NamedTuple = NamedTuple())
     X = Matrix{Float64}(transpose(data[regions, :]))      # time × regions
+    bad = findall(r -> !all(isfinite, view(X, :, r)), axes(X, 2))
+    isempty(bad) || throw(ArgumentError(
+        "regions $(collect(regions)[bad]) contain NaN or Inf values"))
+    flat = findall(r -> std(view(X, :, r)) == 0, axes(X, 2))
+    isempty(flat) || throw(ArgumentError("regions $(collect(regions)[flat]) are constant"))
     Xd, _ = downsampledata(X, [size(X, 1)], new_fs, fs)
     n, nreg = size(Xd)
     span = 2 * lags
@@ -211,14 +219,23 @@ function hmm_burst_detect_and_stats(data::AbstractMatrix, fs::Real;
     burst_amp = fill(NaN, nreg); burst_interval = fill(NaN, nreg)
     corr_vals = fill(NaN, nreg); burst_state = zeros(Int, nreg)
     burst_mask = falses(nreg, n)
+    burst_fo = fill(NaN, nreg); collapsed = falses(nreg)
     for r in 1:nreg
         G = Gammas[r]; env = envs[r, :]
+        if size(G, 2) == 1
+            # dropstates left a single state: there is nothing to call a burst
+            collapsed[r] = true
+            verbose && println("Region $(regs[r]): the HMM collapsed to one state; ",
+                               "its burst statistics are set to NaN")
+            continue
+        end
         c = [std(G[:, k]) > 0 ? cor(G[:, k], env) : -Inf for k in axes(G, 2)]
         bs = argmax(c)
         burst_state[r] = bs
         corr_vals[r] = c[bs]
         mask = G[:, bs] .> gamma_thresh
         burst_mask[r, :] .= mask
+        burst_fo[r] = mean(mask)
         lts = getStateLifeTimes(G, [n]; threshold_Gamma = gamma_thresh)[bs]
         isempty(lts) || (burst_dur[r] = mean(lts) * 1000 / new_fs)
         burst_rate[r] = length(lts) / (n / new_fs)
@@ -233,6 +250,6 @@ function hmm_burst_detect_and_stats(data::AbstractMatrix, fs::Real;
     return (; stats, stat_rows = (:mean, :std, :skewness, :kurtosis),
             stat_cols = (:duration_ms, :rate_per_s, :amplitude, :interval_ms),
             burst_dur, burst_rate, burst_amp, burst_interval, corr_vals, burst_state,
-            burst_mask, Gamma = Gammas, hmm = hmms, envelope = envs,
+            burst_fo, n_states = [h.K for h in hmms], collapsed, burst_mask, Gamma = Gammas, hmm = hmms, envelope = envs,
             fs = Float64(new_fs), T = Tcat, regions = regs)
 end

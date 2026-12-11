@@ -30,16 +30,25 @@ uncertainty in the state mean (the trace term).
 function expected_loglik(X::AbstractMatrix, hmm::HMM)
     n, d = size(X)
     L = zeros(n, hmm.K)
-    Y = similar(X)
+    Z = Matrix{Float64}(undef, n, d)
     for k in 1:hmm.K
         prec = state_precision(hmm, k)
         Lam = expected_precision(prec)
         st = hmm.state[k]
-        Y .= X .- transpose(st.mean_mu)
-        quad = vec(sum((Y * Lam) .* Y; dims = 2))
+        Z .= X .- transpose(st.mean_mu)
         const_k = -0.5 * d * log(2pi) + 0.5 * expected_logdet(prec) -
                   0.5 * tr(Lam * st.mean_S)
-        L[:, k] .= const_k .- 0.5 .* quad
+        # quad[t] = yₜ' Λ yₜ = ‖U yₜ‖² with Λ = U'U, using a triangular multiply
+        U = cholesky(Symmetric(Lam, :U)).U
+        rmul!(Z, transpose(U))
+        Lk = view(L, :, k)
+        fill!(Lk, 0.0)
+        @inbounds for j in 1:d, t in 1:n
+            Lk[t] += Z[t, j]^2
+        end
+        @inbounds for t in 1:n
+            Lk[t] = const_k - 0.5 * Lk[t]
+        end
     end
     return L
 end
@@ -65,8 +74,9 @@ end
 # Expected weighted scatter Σₜ γₜ E[(xₜ - μ)(xₜ - μ)'] for state k.
 function expected_scatter(hmm::HMM, X::AbstractMatrix, g::AbstractVector, k::Integer)
     st = hmm.state[k]
-    Y = X .- transpose(st.mean_mu)
-    Sc = transpose(Y .* g) * Y
+    # Σₜ γₜ yₜyₜ' = W'W with W = diag(√γ) Y, computed as a symmetric rank-k update
+    W = (X .- transpose(st.mean_mu)) .* sqrt.(max.(g, 0.0))
+    Sc = Matrix(Symmetric(BLAS.syrk('U', 'T', 1.0, W), :U))
     Sc .+= sum(g) .* st.mean_S
     return (Sc + Sc') / 2
 end

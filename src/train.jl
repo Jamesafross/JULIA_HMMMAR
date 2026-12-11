@@ -9,7 +9,8 @@ function new_hmm(X::AbstractMatrix, opts::HMMOptions)
     Dir2d, Dir = hidden_priors(opts)
     states = [GaussianState(zeros(d), zeros(d, d), nothing) for _ in 1:K]
     hmm = HMM(K, d, opts, Dir2d, Dir, mu0, iS0, Om0,
-              copy(Dir2d), copy(Dir), zeros(K, K), zeros(K), states, nothing)
+              copy(Dir2d), copy(Dir), zeros(K, K), zeros(K), states, nothing,
+              nothing, nothing)
     refresh_PPi!(hmm)
     return hmm
 end
@@ -55,7 +56,7 @@ The data are standardised if the model was trained with `standardise`.
 """
 function hmmfe(X, T, hmm::HMM)
     Xm, Tv = concatenate_data(X, T)
-    hmm.train.standardise && (Xm = standardise_segments(Xm, Tv))
+    Xm, Tv = prepare_data(Xm, Tv, hmm.train; A = hmm.A, Amean = hmm.Amean)
     _, _, logZ, _ = hsinference(Xm, Tv, hmm)
     return freeenergy(hmm, logZ)
 end
@@ -95,6 +96,24 @@ function hmm_from_gamma(X::AbstractMatrix, T, opts::HMMOptions, Gamma::AbstractM
     return hmm
 end
 
+# getactivestates.m: a state is dropped when Σₜ Γₜₖ ≤ max(4·order·ndim + 5, 10),
+# which is 10 for the Gaussian model.
+const DROPSTATE_THRESHOLD = 10.0
+
+"""Keep only the states marked in `active` (getactivestates.m with dropstates)."""
+function dropstates!(hmm::HMM, active::AbstractVector{Bool})
+    idx = findall(active)
+    isempty(idx) && error("all states would be dropped")
+    hmm.K = length(idx)
+    hmm.state = hmm.state[idx]
+    hmm.prior_Dir2d_alpha = hmm.prior_Dir2d_alpha[idx, idx]
+    hmm.prior_Dir_alpha = hmm.prior_Dir_alpha[idx]
+    hmm.Dir2d_alpha = hmm.Dir2d_alpha[idx, idx]
+    hmm.Dir_alpha = hmm.Dir_alpha[idx]
+    refresh_PPi!(hmm)
+    return hmm
+end
+
 """
     hmmtrain!(hmm, X, T; cyc, tol, verbose) -> (Gamma, Xisum, fehist)
 
@@ -109,6 +128,17 @@ function hmmtrain!(hmm::HMM, X::AbstractMatrix, T; cyc::Integer = hmm.train.cyc,
     Gamma = Xisum = nothing
     for cycle in 1:cyc
         Gamma, Xisum, logZ, _ = hsinference(X, T, hmm)
+        if hmm.train.dropstates && hmm.K > 1
+            active = vec(sum(Gamma; dims = 1)) .> DROPSTATE_THRESHOLD
+            if !all(active)
+                verbose && println("cycle $cycle: dropping state(s) $(findall(.!active)), ",
+                                   "$(count(active)) left")
+                dropstates!(hmm, active)
+                Gamma, Xisum, logZ, _ = hsinference(X, T, hmm)
+                # The free energy is not comparable across a change of K.
+                empty!(fehist)
+            end
+        end
         push!(fehist, freeenergy(hmm, logZ))
         if length(fehist) > 1
             chg = (fehist[end] - fehist[end - 1]) / abs(fehist[1] - fehist[end])
@@ -141,11 +171,16 @@ Train an HMM with Gaussian states by variational Bayes, as `hmmmar.m`.
 Returns the trained `hmm`, the state probabilities `Gamma` (sum(T) × K),
 the joint probabilities of consecutive states `Xi` ((sum(T) - N) × K × K),
 the Viterbi path `vpath` and the free-energy history `fehist`.
+
+With `embeddedlags`, each segment of `Gamma`/`vpath` is shorter by the
+embedding span, as in MATLAB; `padGamma(Gamma, T, hmm)` restores the length.
+With `dropstates = true`, `hmm.K` (and the columns of `Gamma`) can end up
+smaller than `K`.
 """
 function hmmmar(X, T, options::HMMOptions)
     Xm, Tv = concatenate_data(X, T)
     opts = checkoptions(options, size(Xm, 2))
-    opts.standardise && (Xm = standardise_segments(Xm, Tv))
+    Xm, Tv, A, Amean = prepare_data(Xm, Tv, opts)
     rng = opts.rng
 
     best = nothing; bestfe = Inf
@@ -164,6 +199,7 @@ function hmmmar(X, T, options::HMMOptions)
         best = hmm_from_gamma(Xm, Tv, opts, G0)
     end
     hmm = best
+    hmm.A = A; hmm.Amean = Amean
     _, _, fehist = hmmtrain!(hmm, Xm, Tv)
     Gamma, _, _, Xi = hsinference(Xm, Tv, hmm; keep_xi = true)
     vpath = decode_viterbi(Xm, Tv, hmm)

@@ -1,0 +1,11 @@
+[deps]
+HMMMAR = "970f5b0d-ef59-45fc-86cd-6ba172b8a338"
+MAT = "23992714-dd62-5051-b70f-ba57cb901cac"
+NPZ = "15e1cf62-19b3-5cfa-8e77-841668bca605"
+
+[sources]
+HMMMAR = {path = ".."}
+
+[compat]
+MAT = "0.10, 0.11, 0.12, 0.13"
+NPZ = "0.4"

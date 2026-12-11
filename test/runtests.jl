@@ -204,11 +204,18 @@ end
         @test fo ≈ [3/6 3/6 0; 2/4 0 2/4]
         sr = getSwitchingRate(vpath, T; K = 3)
         @test sr ≈ [2 / 5, 1 / 3]
-        lt = getStateLifeTimes(vpath, T, 3)
-        @test lt[2] == [3]        # visits touching a segment edge are dropped
-        @test isempty(lt[3])  # both visits in segment 2 touch an edge
-        @test isempty(lt[1])
-        @test getStateLifeTimes([1, 2, 2, 1], [4], 2)[2] == [2]
+        # MATLAB counts visits that touch a segment edge.
+        lt = getStateLifeTimes(vpath, T; K = 3)
+        @test lt[1] == [2, 1, 2]
+        @test lt[2] == [3]
+        @test lt[3] == [2]
+        @test getStateLifeTimes(vpath, T; K = 3, threshold = 2)[1] == [2, 2]
+        it = getStateIntervalTimes(vpath, T; K = 3)
+        @test it[1] == [3]        # gaps before the first / after the last visit are not counted
+        @test isempty(it[2]) && isempty(it[3])
+        G = [0.9 0.1; 0.5 0.5; 0.8 0.2; 0.1 0.9; 0.7 0.3]
+        @test getStateLifeTimes(G, [5])[1] == [1, 1, 1]
+        @test getStateIntervalTimes(G, [5])[1] == [1, 1]
         @test vpath_from_gamma([0.9 0.1; 0.2 0.8]) == [1, 2]
     end
 
@@ -216,5 +223,146 @@ end
         G = initGamma_random([200, 300], 4, 10.0; rng = MersenneTwister(13))
         @test size(G) == (500, 4)
         @test all(isapprox.(sum(G; dims = 2), 1))
+    end
+
+    @testset "time-delay embedding" begin
+        X = reshape(collect(1.0:20.0), 10, 2)
+        X[:, 2] .*= 100
+        Xe, Te = embeddata(X, [6, 4], [-1, 0, 1])
+        @test Te == [4, 2]
+        # Column (c-1)*L + l holds channel c shifted by lags[l]: Xe[t] = X[t - lag].
+        @test Xe[1, :] == [3.0, 2.0, 1.0, 1300.0, 1200.0, 1100.0]
+        @test Xe[4, 1:3] == [6.0, 5.0, 4.0]
+        @test Xe[5, 1:3] == [9.0, 8.0, 7.0]         # second segment starts afresh
+        @test_throws ArgumentError embeddata(X, [6, 4], -3:3)
+
+        # padGamma restores the original length, padding with segment means.
+        opts = H.checkoptions(HMMOptions(K = 2, embeddedlags = -1:1), 1)
+        G = [1.0 0; 0 1; 1 0; 1 0; 0 1; 0 1]
+        Gp = padGamma(G, [6, 4], opts)
+        @test size(Gp) == (10, 2)
+        @test Gp[1, :] ≈ [0.75, 0.25] && Gp[2:5, :] == G[1:4, :] && Gp[6, :] ≈ [0.75, 0.25]
+        @test Gp[7, :] ≈ [0, 1] && Gp[10, :] ≈ [0, 1]
+    end
+
+    # Two zero-mean AR(1) regimes with the same variance but opposite
+    # autocorrelation: only distinguishable through their temporal structure.
+    function sim_ar_regimes(n, seed)
+        rng = MersenneTwister(seed)
+        x = zeros(n); s = zeros(Int, n); state = 1; phi = (0.9, -0.9)
+        for t in 2:n
+            rand(rng) < 0.01 && (state = 3 - state)
+            s[t] = state
+            x[t] = phi[state] * x[t - 1] + sqrt(1 - phi[state]^2) * randn(rng)
+        end
+        s[1] = s[2]
+        return x, s
+    end
+
+    @testset "TDE-HMM separates spectrally different states" begin
+        x, s = sim_ar_regimes(6000, 21)
+        T = fill(1000, 6)
+        lags = -3:3
+        hmm, Gamma, Xi, vpath, fe = hmmmar(x, T; K = 2, embeddedlags = lags,
+                                           rng = MersenneTwister(22))
+        @test hmm.train.zeromean && hmm.train.covtype === :full
+        @test hmm.ndim == 7
+        @test size(Gamma, 1) == sum(T) - 6 * length(T)
+        @test all(diff(fe) .<= 1e-8 * abs(fe[end]))
+        Gp = padGamma(Gamma, T, hmm)
+        @test size(Gp, 1) == sum(T)
+        # compare on the embedded (unpadded) samples
+        keep = reduce(vcat, [r[4:(end - 3)] for r in H.segment_ranges(T)])
+        @test best_accuracy(vpath, s[keep], 2) > 0.9
+        # a non-embedded Gaussian HMM cannot tell them apart
+        _, _, _, vp0 = hmmmar(x, T; K = 2, rng = MersenneTwister(22))
+        @test best_accuracy(vp0, s, 2) < 0.75
+        # decoding reproduces training output
+        @test hmmdecode(x, T, hmm; type = :viterbi) == vpath
+        @test_throws ArgumentError hmmmar(x, T; K = 2, embeddedlags = lags, covtype = :diag)
+    end
+
+    @testset "TDE with PCA" begin
+        x, s = sim_ar_regimes(6000, 23)
+        X = hcat(x, 0.5 .* x .+ 0.1 .* randn(MersenneTwister(1), 6000))
+        T = fill(1500, 4)
+        hmm, Gamma, Xi, vpath = hmmmar(X, T; K = 2, embeddedlags = -3:3, pca = 4,
+                                       rng = MersenneTwister(24))
+        @test hmm.ndim == 4 && size(hmm.A) == (14, 4)
+        keep = reduce(vcat, [r[4:(end - 3)] for r in H.segment_ranges(T)])
+        @test best_accuracy(vpath, s[keep], 2) > 0.9
+        G2, _ = hmmdecode(X, T, hmm)
+        @test G2 ≈ Gamma
+        @test_throws DimensionMismatch hmmdecode(x, T, hmm)
+        hmmv, = hmmmar(X, T; K = 2, embeddedlags = -3:3, pca = 0.9, rng = MersenneTwister(24))
+        @test 1 <= hmmv.ndim < 14
+    end
+
+    @testset "dropstates" begin
+        X, v, T = sim3(T = fill(500, 2))
+        Xtwo = X[v .!= 3, :]
+        hmm, Gamma, = hmmmar(Xtwo, [size(Xtwo, 1)]; K = 6, dropstates = true,
+                             DirichletDiag = 100, rng = MersenneTwister(25))
+        @test hmm.K < 6
+        @test size(Gamma, 2) == hmm.K
+        @test length(hmm.state) == hmm.K && size(hmm.P) == (hmm.K, hmm.K)
+        @test all(isapprox.(sum(Gamma; dims = 2), 1))
+    end
+
+    @testset "downsampling and wavelets" begin
+        fs = 500
+        t = (0:(5fs - 1)) ./ fs
+        x = sin.(2pi * 5 .* t) .+ 0.5 .* sin.(2pi * 120 .* t)   # 120 Hz is above the new Nyquist
+        Xd, Td = downsampledata(reshape(x, :, 1), [length(x)], 100, fs)
+        @test Td == [500] && size(Xd) == (500, 1)
+        td = (0:499) ./ 100
+        mid = 50:450
+        @test maximum(abs.(Xd[mid, 1] .- sin.(2pi * 5 .* td[mid]))) < 0.05
+
+        freqs = cwt_frequencies(100)
+        @test freqs[1] < 50 && issorted(freqs; rev = true)
+        @test freqs[1] / freqs[11] ≈ 2           # 10 voices per octave
+        # A sinusoid at a grid frequency has wavelet amplitude ≈ its amplitude.
+        f0 = freqs[findfirst(f -> f < 20, freqs)]
+        y = 3 .* cos.(2pi * f0 .* (0:999) ./ 100)
+        W = cwt_morlet(y, 100, [f0])
+        @test mean(abs.(W[1, 200:800])) ≈ 3 rtol = 0.02
+        env = band_envelope(y, 100)
+        @test all(env .> 0)
+        @test HMMMAR.kurtosis(randn(MersenneTwister(2), 100_000)) ≈ 3 atol = 0.05
+        @test HMMMAR.dummy_trials(1030, 400, 24) == [400, 400, 230]
+        @test HMMMAR.dummy_trials(810, 400, 24) == [400, 410]
+    end
+
+    @testset "beta-burst pipeline" begin
+        fs = 500; n = 60 * fs
+        data = zeros(2, n); truth = falses(2, n)
+        for r in 1:2
+            rng = MersenneTwister(30 + r)
+            t = (0:(n - 1)) ./ fs
+            b = falses(n); i = 1
+            while true
+                i += rand(rng, 200:600); L = rand(rng, 50:150)
+                i + L > n && break
+                b[i:(i + L - 1)] .= true; i += L
+            end
+            data[r, :] .= 0.5 .* randn(rng, n) .+ 2 .* b .* sin.(2pi * 20 .* t)
+            truth[r, :] .= b
+        end
+        res = hmm_burst_detect_and_stats(data, fs; K = 2, verbose = false, seed = 3)
+        @test size(res.stats) == (4, 4)
+        @test size(res.burst_mask) == (2, 6000)
+        @test res.fs == 100 && sum(res.T) == 6000
+        for r in 1:2
+            tb = truth[r, 1:5:end]
+            m = res.burst_mask[r, :]
+            @test mean(m[tb]) > 0.85                # most true burst samples detected
+            @test mean(.!m[.!tb]) > 0.65            # most non-burst samples rejected
+            @test res.corr_vals[r] > 0.5
+        end
+        # true bursts last 100-300 ms at about 1.4 per second
+        @test all(100 .< res.burst_dur .< 500)
+        @test all(0.7 .< res.burst_rate .< 2.5)
+        @test res.stats[1, 1] ≈ mean(res.burst_dur)
     end
 end

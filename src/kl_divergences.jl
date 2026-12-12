@@ -1,26 +1,30 @@
-# Small numerical helpers and the KL divergences used in the free energy.
+# Special functions and the KL divergences between posteriors and priors
+# that make up the free energy.
 
 """Log of the multivariate gamma function Γ_d(a)."""
 function logmvgamma(a::Real, d::Integer)
-    s = d * (d - 1) / 4 * log(pi)
+    total = d * (d - 1) / 4 * log(pi)
     for j in 1:d
-        s += loggamma(a + (1 - j) / 2)
+        total += loggamma(a + (1 - j) / 2)
     end
-    return s
+    return total
 end
 
 """Multivariate digamma ψ_d(a) = Σ_j ψ(a + (1 - j)/2)."""
 mvdigamma(a::Real, d::Integer) = sum(digamma(a + (1 - j) / 2) for j in 1:d)
 
+"""log-determinant of a positive definite matrix, via its Cholesky factor."""
 logdet_pd(A::AbstractMatrix) = logdet(cholesky(Symmetric(A)))
 
 """KL(Dir(a) ‖ Dir(b)). Entries where both are zero are ignored."""
 function dirichlet_kl(a::AbstractVector, b::AbstractVector)
-    m = (a .> 0) .| (b .> 0)
-    a = a[m]; b = b[m]
-    sa = sum(a); sb = sum(b)
-    kl = loggamma(sa) - sum(loggamma, a) - loggamma(sb) + sum(loggamma, b)
-    kl += sum((a .- b) .* (digamma.(a) .- digamma(sa)))
+    used = (a .> 0) .| (b .> 0)
+    a = a[used]
+    b = b[used]
+    sum_a = sum(a)
+    sum_b = sum(b)
+    kl = loggamma(sum_a) - sum(loggamma, a) - loggamma(sum_b) + sum(loggamma, b)
+    kl += sum((a .- b) .* (digamma.(a) .- digamma(sum_a)))
     return kl
 end
 
@@ -37,8 +41,8 @@ diagonal covariance, given here by its precisions `iS0`.
 function gauss_kl_diagprior(m::AbstractVector, S::AbstractMatrix,
                             m0::AbstractVector, iS0::AbstractVector)
     d = length(m)
-    dm = m .- m0
-    return 0.5 * (sum(iS0 .* diag(S)) + sum(iS0 .* dm .^ 2) - d -
+    mean_difference = m .- m0
+    return 0.5 * (sum(iS0 .* diag(S)) + sum(iS0 .* mean_difference .^ 2) - d -
                   sum(log, iS0) - logdet_pd(S))
 end
 
@@ -48,9 +52,10 @@ the toolbox's parameterisation: E[Λ] = ν B⁻¹ (i.e. scale matrix V = B⁻¹)
 """
 function wishart_kl(nu::Real, B::AbstractMatrix, nu0::Real, B0::AbstractMatrix)
     d = size(B, 1)
-    ldB = logdet_pd(B); ldB0 = logdet_pd(B0)
-    trterm = tr(B0 / Symmetric(B))
-    return -0.5 * nu0 * (ldB0 - ldB) + 0.5 * nu * (trterm - d) +
+    logdet_B = logdet_pd(B)
+    logdet_B0 = logdet_pd(B0)
+    trace_term = tr(B0 / Symmetric(B))
+    return -0.5 * nu0 * (logdet_B0 - logdet_B) + 0.5 * nu * (trace_term - d) +
            logmvgamma(nu0 / 2, d) - logmvgamma(nu / 2, d) +
            0.5 * (nu - nu0) * mvdigamma(nu / 2, d)
 end

@@ -121,7 +121,7 @@ names:
 | `hmmmar.m`, `hmmmar_init.m`, `initGamma_random.m` | `hmmmar`, `initGamma_random` (`src/train.jl`) |
 | `hmmtrain.m` | `hmmtrain!` |
 | `hsinference.m`, `fb_Gamma_inference.m` | `hsinference`, `forward_backward` |
-| `obsinit.m`, `obsupdate.m`, `updateW.m`, `updateOmega.m`, `obslike.m` | `src/gaussian.jl` |
+| `obsinit.m`, `obsupdate.m`, `updateW.m`, `updateOmega.m`, `obslike.m` | `src/gaussian_observations.jl` |
 | `hmmhsinit.m`, `hsupdate.m` | `src/markov_chain.jl` |
 | `evalfreeenergy.m`, `hmmfe.m` | `freeenergy`, `hmmfe` |
 | `hmmdecode.m` | `hmmdecode` |

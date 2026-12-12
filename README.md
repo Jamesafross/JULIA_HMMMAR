@@ -9,6 +9,14 @@ time-delay embedded HMM (TDE-HMM) with optional PCA and `dropstates`. A
 beta-burst detection pipeline is included. MAR observation models and spectra
 are next (see the roadmap below).
 
+**Documentation:** https://jamesafross.github.io/JULIA_HMMMAR/dev/ (every
+public function, with a getting-started guide). To build it locally:
+
+```
+julia --project=docs -e 'using Pkg; Pkg.instantiate()'   # first time only
+julia --project=docs docs/make.jl                        # then open docs/build/index.html
+```
+
 ## Quick start
 
 ```julia

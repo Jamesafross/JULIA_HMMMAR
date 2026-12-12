@@ -1,16 +1,19 @@
-# Variational Bayes training loop (hmmtrain.m), initialisation
-# (hmmmar_init.m, initGamma_random.m) and the hmmmar entry point.
+# Training: the variational Bayes loop, its E-step and free energy, random
+# initialisation, dropping empty states, and the `hmmmar` entry point.
+# MATLAB equivalents: hmmmar.m, hmmtrain.m, hsinference.m, hmmmar_init.m,
+# initGamma_random.m, getactivestates.m, evalfreeenergy.m, hmmfe.m.
 
 """Create an HMM with priors set from the data and posteriors set to priors."""
 function new_hmm(X::AbstractMatrix, opts::HMMOptions)
     d = size(X, 2)
     K = opts.K
-    mu0, iS0, Om0 = obs_priors(X, opts)
-    Dir2d, Dir = hidden_priors(opts)
+    prior_mean_mu, prior_mean_iS, prior_Omega = obs_priors(X, opts)
+    transition_prior, initial_prior = hidden_priors(opts)
     states = [GaussianState(zeros(d), zeros(d, d), nothing) for _ in 1:K]
-    hmm = HMM(K, d, opts, Dir2d, Dir, mu0, iS0, Om0,
-              copy(Dir2d), copy(Dir), zeros(K, K), zeros(K), states, nothing,
-              nothing, nothing)
+    hmm = HMM(K, d, opts, transition_prior, initial_prior,
+              prior_mean_mu, prior_mean_iS, prior_Omega,
+              copy(transition_prior), copy(initial_prior), zeros(K, K), zeros(K), states,
+              nothing, nothing, nothing)
     refresh_PPi!(hmm)
     return hmm
 end
@@ -23,22 +26,23 @@ expected log-likelihoods and exp(E[log P]), exp(E[log Pi]).
 Returns `(Gamma, Xisum, logZ, Xi)` with `logZ` summed over segments.
 """
 function hsinference(X::AbstractMatrix, T, hmm::HMM; keep_xi::Bool = false)
-    L = expected_loglik(X, hmm)
-    Pt = exp.(expected_log_dirichlet_rows(hmm.Dir2d_alpha))
-    pit = exp.(expected_log_dirichlet(hmm.Dir_alpha))
+    loglik = expected_loglik(X, hmm)
+    transition_weights = exp.(expected_log_dirichlet_rows(hmm.Dir2d_alpha))
+    initial_weights = exp.(expected_log_dirichlet(hmm.Dir_alpha))
     K = hmm.K
     Gamma = zeros(size(X, 1), K)
     Xisum = zeros(K, K)
-    Xis = keep_xi ? Array{Float64, 3}[] : nothing
+    segment_Xis = keep_xi ? Array{Float64, 3}[] : nothing
     logZ = 0.0
-    for r in segment_ranges(T)
-        G, Xs, lz, Xi = forward_backward(view(L, r, :), Pt, pit; keep_xi)
-        Gamma[r, :] .= G
-        Xisum .+= Xs
-        logZ += lz
-        keep_xi && push!(Xis, Xi)
+    for segment in segment_ranges(T)
+        segment_Gamma, segment_Xisum, segment_logZ, segment_Xi =
+            forward_backward(view(loglik, segment, :), transition_weights, initial_weights; keep_xi)
+        Gamma[segment, :] .= segment_Gamma
+        Xisum .+= segment_Xisum
+        logZ += segment_logZ
+        keep_xi && push!(segment_Xis, segment_Xi)
     end
-    Xi = keep_xi ? reduce(vcat, Xis) : nothing
+    Xi = keep_xi ? reduce(vcat, segment_Xis) : nothing
     return Gamma, Xisum, logZ, Xi
 end
 
@@ -55,9 +59,10 @@ Free energy of a trained model on (possibly new) data, as `hmmfe.m`.
 The data are standardised if the model was trained with `standardise`.
 """
 function hmmfe(X, T, hmm::HMM)
-    Xm, Tv = concatenate_data(X, T)
-    Xm, Tv = prepare_data(Xm, Tv, hmm.train; A = hmm.A, Amean = hmm.Amean)
-    _, _, logZ, _ = hsinference(Xm, Tv, hmm)
+    data, segment_lengths = concatenate_data(X, T)
+    data, segment_lengths = prepare_data(data, segment_lengths, hmm.train;
+                                         A = hmm.A, Amean = hmm.Amean)
+    _, _, logZ, _ = hsinference(data, segment_lengths, hmm)
     return freeenergy(hmm, logZ)
 end
 hmmfe(X, hmm::HMM) = hmmfe(X, nothing, hmm)
@@ -73,17 +78,20 @@ function initGamma_random(T, K::Integer, DirichletDiag::Real;
                           rng::AbstractRNG = Random.default_rng())
     P = ones(K, K) .+ (DirichletDiag - 1) .* Matrix(I, K, K)
     normalise_rows!(P)
-    cP = cumsum(P; dims = 2)
+    cumulative_P = cumsum(P; dims = 2)
     Gamma = zeros(sum(T), K)
-    for r in segment_ranges(T)
-        s = rand(rng, 1:K)
-        for t in r
-            t > first(r) && (s = min(searchsortedfirst(view(cP, s, :), rand(rng)), K))
-            Gamma[t, s] = 1.0
+    for segment in segment_ranges(T)
+        state = rand(rng, 1:K)
+        for t in segment
+            if t > first(segment)
+                state = min(searchsortedfirst(view(cumulative_P, state, :), rand(rng)), K)
+            end
+            Gamma[t, state] = 1.0
         end
-        G = view(Gamma, r, :)
-        G .+= 1e-4 .* rand(rng, length(r), K)
-        normalise_rows!(G)
+        # A little noise so that no state probability is exactly zero.
+        segment_Gamma = view(Gamma, segment, :)
+        segment_Gamma .+= 1e-4 .* rand(rng, length(segment), K)
+        normalise_rows!(segment_Gamma)
     end
     return Gamma
 end
@@ -96,20 +104,23 @@ function hmm_from_gamma(X::AbstractMatrix, T, opts::HMMOptions, Gamma::AbstractM
     return hmm
 end
 
-# getactivestates.m: a state is dropped when Σₜ Γₜₖ ≤ max(4·order·ndim + 5, 10),
-# which is 10 for the Gaussian model.
+"""
+A state is dropped when its expected number of time points Σₜ Γₜₖ is at
+most this (getactivestates.m: max(4·order·ndim + 5, 10), which is 10 for
+the Gaussian model).
+"""
 const DROPSTATE_THRESHOLD = 10.0
 
 """Keep only the states marked in `active` (getactivestates.m with dropstates)."""
 function dropstates!(hmm::HMM, active::AbstractVector{Bool})
-    idx = findall(active)
-    isempty(idx) && error("all states would be dropped")
-    hmm.K = length(idx)
-    hmm.state = hmm.state[idx]
-    hmm.prior_Dir2d_alpha = hmm.prior_Dir2d_alpha[idx, idx]
-    hmm.prior_Dir_alpha = hmm.prior_Dir_alpha[idx]
-    hmm.Dir2d_alpha = hmm.Dir2d_alpha[idx, idx]
-    hmm.Dir_alpha = hmm.Dir_alpha[idx]
+    kept = findall(active)
+    isempty(kept) && error("all states would be dropped")
+    hmm.K = length(kept)
+    hmm.state = hmm.state[kept]
+    hmm.prior_Dir2d_alpha = hmm.prior_Dir2d_alpha[kept, kept]
+    hmm.prior_Dir_alpha = hmm.prior_Dir_alpha[kept]
+    hmm.Dir2d_alpha = hmm.Dir2d_alpha[kept, kept]
+    hmm.Dir_alpha = hmm.Dir_alpha[kept]
     refresh_PPi!(hmm)
     return hmm
 end
@@ -141,9 +152,9 @@ function hmmtrain!(hmm::HMM, X::AbstractMatrix, T; cyc::Integer = hmm.train.cyc,
         end
         push!(fehist, freeenergy(hmm, logZ))
         if length(fehist) > 1
-            chg = (fehist[end] - fehist[end - 1]) / abs(fehist[1] - fehist[end])
-            verbose && println("cycle $cycle free energy = $(fehist[end]), relative change = $chg")
-            abs(chg) < tol && break
+            relative_change = (fehist[end] - fehist[end - 1]) / abs(fehist[1] - fehist[end])
+            verbose && println("cycle $cycle free energy = $(fehist[end]), relative change = $relative_change")
+            abs(relative_change) < tol && break
         else
             verbose && println("cycle $cycle free energy = $(fehist[end])")
         end
@@ -178,34 +189,36 @@ With `dropstates = true`, `hmm.K` (and the columns of `Gamma`) can end up
 smaller than `K`.
 """
 function hmmmar(X, T, options::HMMOptions)
-    Xm, Tv = concatenate_data(X, T)
-    opts = checkoptions(options, size(Xm, 2))
-    Xm, Tv, A, Amean = prepare_data(Xm, Tv, opts)
+    data, segment_lengths = concatenate_data(X, T)
+    opts = checkoptions(options, size(data, 2))
+    data, segment_lengths, A, Amean = prepare_data(data, segment_lengths, opts)
     rng = opts.rng
 
-    best = nothing; bestfe = Inf
     # As hmmmar_init.m: the random initial state time courses are made
     # sticky in proportion to the segment length, not with DirichletDiag.
-    Dinit = min(median(Tv) / 10, 500)
+    init_stickiness = min(median(segment_lengths) / 10, 500)
+    random_start() = hmm_from_gamma(data, segment_lengths, opts,
+                                    initGamma_random(segment_lengths, opts.K, init_stickiness; rng))
     if opts.initrep > 0 && opts.initcyc > 0 && opts.K > 1
+        # Several short runs from random starts; keep the one with the lowest free energy.
+        hmm = nothing
+        best_free_energy = Inf
         for rep in 1:opts.initrep
-            G0 = initGamma_random(Tv, opts.K, Dinit; rng)
-            h = hmm_from_gamma(Xm, Tv, opts, G0)
-            _, _, fe = hmmtrain!(h, Xm, Tv; cyc = opts.initcyc, verbose = false)
+            candidate = random_start()
+            _, _, fe = hmmtrain!(candidate, data, segment_lengths; cyc = opts.initcyc, verbose = false)
             opts.verbose && println("init rep $rep free energy = $(fe[end])")
-            if fe[end] < bestfe
-                best, bestfe = h, fe[end]
+            if fe[end] < best_free_energy
+                hmm, best_free_energy = candidate, fe[end]
             end
         end
     else
-        G0 = initGamma_random(Tv, opts.K, Dinit; rng)
-        best = hmm_from_gamma(Xm, Tv, opts, G0)
+        hmm = random_start()
     end
-    hmm = best
-    hmm.A = A; hmm.Amean = Amean
-    _, _, fehist = hmmtrain!(hmm, Xm, Tv)
-    Gamma, _, _, Xi = hsinference(Xm, Tv, hmm; keep_xi = true)
-    vpath = decode_viterbi(Xm, Tv, hmm)
+    hmm.A = A
+    hmm.Amean = Amean
+    _, _, fehist = hmmtrain!(hmm, data, segment_lengths)
+    Gamma, _, _, Xi = hsinference(data, segment_lengths, hmm; keep_xi = true)
+    vpath = decode_viterbi(data, segment_lengths, hmm)
     return hmm, Gamma, Xi, vpath, fehist
 end
 hmmmar(X, T = nothing; kwargs...) = hmmmar(X, T, HMMOptions(; kwargs...))

@@ -1,6 +1,7 @@
-# Posterior/prior distributions over a precision matrix, the state
-# observation model, and the HMM itself.
+# The model's types: distributions over a precision (inverse covariance)
+# matrix, one state's Gaussian observation model, and the HMM itself.
 
+"""A prior or posterior over a precision matrix (Wishart or Gamma)."""
 abstract type PrecisionPosterior end
 
 """
@@ -21,19 +22,22 @@ struct GammaPosterior <: PrecisionPosterior
     rate::Vector{Float64}
 end
 
+"""Number of channels the precision matrix covers."""
 ndims_prec(p::WishartPosterior) = size(p.rate, 1)
 ndims_prec(p::GammaPosterior) = length(p.rate)
 
+"""E[Λ], the expected precision matrix."""
 expected_precision(p::WishartPosterior) = p.shape * inv(Symmetric(p.rate))
 expected_precision(p::GammaPosterior) = Matrix(Diagonal(p.shape ./ p.rate))
 
-# E[log|Λ|], keeping all constants so that the free energy is exact.
+"""E[log|Λ|], keeping all constants so that the free energy is exact."""
 function expected_logdet(p::WishartPosterior)
     d = ndims_prec(p)
     return mvdigamma(p.shape / 2, d) + d * log(2) - logdet_pd(p.rate)
 end
 expected_logdet(p::GammaPosterior) = sum(digamma(p.shape) .- log.(p.rate))
 
+"""KL(q ‖ p) between two precision distributions of the same kind."""
 kl(q::WishartPosterior, p::WishartPosterior) = wishart_kl(q.shape, q.rate, p.shape, p.rate)
 kl(q::GammaPosterior, p::GammaPosterior) =
     sum(gamma_kl(q.shape, q.rate[n], p.shape, p.rate[n]) for n in eachindex(q.rate))
@@ -82,6 +86,7 @@ mutable struct HMM
     Amean::Union{Nothing, Vector{Float64}}
 end
 
+"""Short one-line description, e.g. `HMM(K = 3, ndim = 4, covtype = :full)`."""
 function Base.show(io::IO, hmm::HMM)
     print(io, "HMM(K = $(hmm.K), ndim = $(hmm.ndim), covtype = :$(hmm.train.covtype)",
           hmm.train.zeromean ? ", zeromean" : "", ")")

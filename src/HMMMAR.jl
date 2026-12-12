@@ -27,11 +27,11 @@ export downsampledata, cwt_morlet, cwt_frequencies, band_envelope
 export hmm_burst_detect_and_stats
 
 include("options.jl")          # HMMOptions and checking them
-include("math.jl")             # special functions and KL divergences
+include("kl_divergences.jl")   # special functions and KL divergences
 include("types.jl")            # the HMM and its posterior distributions
 include("preprocessing.jl")    # segments, standardising, embedding, PCA
 include("forward_backward.jl") # forward-backward and Viterbi for one segment
-include("gaussian.jl")         # Gaussian observation model
+include("gaussian_observations.jl") # Gaussian observation model
 include("markov_chain.jl")     # transition matrix and initial-state probabilities
 include("train.jl")            # variational Bayes training (hmmmar)
 include("decode.jl")           # hmmdecode

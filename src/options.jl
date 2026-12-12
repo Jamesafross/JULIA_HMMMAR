@@ -1,3 +1,7 @@
+# Training options (the `options` struct of the MATLAB toolbox) and the
+# checks and data-dependent defaults applied to them (checkoptions.m).
+
+"""Covariance types the Gaussian observation model supports."""
 const COVTYPES = (:full, :diag, :sharedfull, :shareddiag)
 
 """
@@ -53,9 +57,17 @@ Base.@kwdef struct HMMOptions
     rng::AbstractRNG = Random.default_rng()
 end
 
+"""True when the options ask for time-delay embedding (more than one lag)."""
 isembedded(opts::HMMOptions) = length(opts.embeddedlags) > 1
 
-"""Resolve defaults that depend on the data, and validate options."""
+"""
+    checkoptions(opts, ndim) -> HMMOptions
+
+Fill in the defaults that depend on the data (`covtype = :auto`,
+`zeromean`, `standardise_pc`), sort the lags, map the `:unique*` aliases to
+the shared covariance types, and throw an `ArgumentError` for invalid or
+contradictory settings. `ndim` is the number of channels.
+"""
 function checkoptions(opts::HMMOptions, ndim::Integer)
     opts.K >= 1 || throw(ArgumentError("K must be at least 1"))
     lags = sort(unique(opts.embeddedlags))
@@ -87,5 +99,8 @@ function checkoptions(opts::HMMOptions, ndim::Integer)
         PriorWeightingPi = opts.PriorWeightingPi, verbose = opts.verbose, rng = opts.rng)
 end
 
+"""True when all states share one covariance matrix."""
 isshared(opts::HMMOptions) = opts.covtype in (:sharedfull, :shareddiag)
+
+"""True when the covariance is diagonal (independent channels)."""
 isdiagcov(opts::HMMOptions) = opts.covtype in (:diag, :shareddiag)

@@ -1,18 +1,24 @@
-# State decoding on new or training data (hmmdecode.m).
+# Decoding the hidden states of new or training data with a trained model.
+# MATLAB equivalent: hmmdecode.m.
 
-"""Number of channels of the data before embedding and PCA."""
+"""Number of channels the data had before embedding and PCA."""
 function raw_channels(hmm::HMM)
-    d = hmm.A === nothing ? hmm.ndim : size(hmm.A, 1)
-    return d ÷ length(hmm.train.embeddedlags)
+    n_embedded_channels = hmm.A === nothing ? hmm.ndim : size(hmm.A, 1)
+    return n_embedded_channels ÷ length(hmm.train.embeddedlags)
 end
 
+"""
+    decode_viterbi(X, T, hmm) -> Vector{Int}
+
+Viterbi path of already preprocessed data `X`, segment by segment.
+"""
 function decode_viterbi(X::AbstractMatrix, T, hmm::HMM)
-    L = expected_loglik(X, hmm)
+    loglik = expected_loglik(X, hmm)
     logP = log.(hmm.P)
     logPi = log.(hmm.Pi)
     vpath = zeros(Int, size(X, 1))
-    for r in segment_ranges(T)
-        vpath[r] .= viterbi(view(L, r, :), logP, logPi)
+    for segment in segment_ranges(T)
+        vpath[segment] .= viterbi(view(loglik, segment, :), logP, logPi)
     end
     return vpath
 end
@@ -33,16 +39,17 @@ embedding, PCA with the training loadings). With `embeddedlags` the output is
 shorter than the data; see `padGamma`.
 """
 function hmmdecode(X, T, hmm::HMM; type::Symbol = :state)
-    Xm, Tv = concatenate_data(X, T)
-    nch = raw_channels(hmm)
-    size(Xm, 2) == nch ||
-        throw(DimensionMismatch("model has $nch channels, data has $(size(Xm, 2))"))
-    Xm, Tv = prepare_data(Xm, Tv, hmm.train; A = hmm.A, Amean = hmm.Amean)
+    data, segment_lengths = concatenate_data(X, T)
+    n_channels = raw_channels(hmm)
+    size(data, 2) == n_channels ||
+        throw(DimensionMismatch("model has $n_channels channels, data has $(size(data, 2))"))
+    data, segment_lengths = prepare_data(data, segment_lengths, hmm.train;
+                                         A = hmm.A, Amean = hmm.Amean)
     if type === :state
-        Gamma, _, _, Xi = hsinference(Xm, Tv, hmm; keep_xi = true)
+        Gamma, _, _, Xi = hsinference(data, segment_lengths, hmm; keep_xi = true)
         return Gamma, Xi
     elseif type in (:sequential, :viterbi)
-        return decode_viterbi(Xm, Tv, hmm)
+        return decode_viterbi(data, segment_lengths, hmm)
     else
         throw(ArgumentError("type must be :state, :sequential or :viterbi"))
     end

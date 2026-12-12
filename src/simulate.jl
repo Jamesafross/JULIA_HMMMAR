@@ -1,4 +1,5 @@
-# Simulation of data from a Gaussian HMM (simhmmmar.m, simgauss.m).
+# Simulating data from a Gaussian HMM, for tests and sanity checks.
+# MATLAB equivalents: simhmmmar.m and simgauss.m.
 
 """
     simhmm(T, P, Pi, means, covs; rng) -> (X, vpath)
@@ -11,22 +12,25 @@ from `Pi`. Returns the (sum(T) × ndim) data and the true state sequence.
 function simhmm(T, P::AbstractMatrix, Pi::AbstractVector,
                 means::AbstractVector, covs::AbstractVector;
                 rng::AbstractRNG = Random.default_rng())
-    Tv = T isa Integer ? [T] : collect(Int, T)
-    K = length(Pi)
-    size(P) == (K, K) || throw(DimensionMismatch("P must be K × K"))
-    length(means) == K == length(covs) || throw(DimensionMismatch("need K means and covs"))
-    d = length(means[1])
-    chols = [cholesky(Symmetric(Matrix{Float64}(c))).L for c in covs]
-    cP = cumsum(P ./ sum(P; dims = 2); dims = 2)
-    cPi = cumsum(Pi ./ sum(Pi))
-    X = zeros(sum(Tv), d)
-    vpath = zeros(Int, sum(Tv))
-    for r in segment_ranges(Tv)
-        s = min(searchsortedfirst(cPi, rand(rng)), K)
-        for t in r
-            t > first(r) && (s = min(searchsortedfirst(view(cP, s, :), rand(rng)), K))
-            vpath[t] = s
-            X[t, :] .= means[s] .+ chols[s] * randn(rng, d)
+    segment_lengths = T isa Integer ? [T] : collect(Int, T)
+    n_states = length(Pi)
+    size(P) == (n_states, n_states) || throw(DimensionMismatch("P must be K × K"))
+    length(means) == n_states == length(covs) || throw(DimensionMismatch("need K means and covs"))
+    n_channels = length(means[1])
+    cov_factors = [cholesky(Symmetric(Matrix{Float64}(c))).L for c in covs]
+    # Cumulative probabilities, so a uniform draw picks the next state.
+    cumulative_P = cumsum(P ./ sum(P; dims = 2); dims = 2)
+    cumulative_Pi = cumsum(Pi ./ sum(Pi))
+    X = zeros(sum(segment_lengths), n_channels)
+    vpath = zeros(Int, sum(segment_lengths))
+    for segment in segment_ranges(segment_lengths)
+        state = min(searchsortedfirst(cumulative_Pi, rand(rng)), n_states)
+        for t in segment
+            if t > first(segment)
+                state = min(searchsortedfirst(view(cumulative_P, state, :), rand(rng)), n_states)
+            end
+            vpath[t] = state
+            X[t, :] .= means[state] .+ cov_factors[state] * randn(rng, n_channels)
         end
     end
     return X, vpath

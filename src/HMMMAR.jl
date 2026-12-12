@@ -26,17 +26,17 @@ export getStateIntervalTimes, padGamma, embeddata
 export downsampledata, cwt_morlet, cwt_frequencies, band_envelope
 export hmm_burst_detect_and_stats
 
-include("options.jl")
-include("math.jl")
-include("types.jl")
-include("data.jl")
-include("forwardbackward.jl")
-include("gaussian.jl")
-include("hidden.jl")
-include("train.jl")
-include("decode.jl")
-include("simulate.jl")
-include("analysis.jl")
-include("bursts.jl")
+include("options.jl")          # HMMOptions and checking them
+include("math.jl")             # special functions and KL divergences
+include("types.jl")            # the HMM and its posterior distributions
+include("preprocessing.jl")    # segments, standardising, embedding, PCA
+include("forward_backward.jl") # forward-backward and Viterbi for one segment
+include("gaussian.jl")         # Gaussian observation model
+include("markov_chain.jl")     # transition matrix and initial-state probabilities
+include("train.jl")            # variational Bayes training (hmmmar)
+include("decode.jl")           # hmmdecode
+include("simulate.jl")         # simulating data from an HMM
+include("state_statistics.jl") # fractional occupancy, life times, etc.
+include("bursts.jl")           # beta-burst detection pipeline
 
 end # module

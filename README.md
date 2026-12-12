@@ -122,12 +122,12 @@ names:
 | `hmmtrain.m` | `hmmtrain!` |
 | `hsinference.m`, `fb_Gamma_inference.m` | `hsinference`, `forward_backward` |
 | `obsinit.m`, `obsupdate.m`, `updateW.m`, `updateOmega.m`, `obslike.m` | `src/gaussian.jl` |
-| `hmmhsinit.m`, `hsupdate.m` | `src/hidden.jl` |
+| `hmmhsinit.m`, `hsupdate.m` | `src/markov_chain.jl` |
 | `evalfreeenergy.m`, `hmmfe.m` | `freeenergy`, `hmmfe` |
 | `hmmdecode.m` | `hmmdecode` |
 | `simhmmmar.m` | `simhmm`, `simhmmmar` |
-| `utils/analysis/*`, `padGamma.m` | `src/analysis.jl` |
-| `embeddata.m`, `highdim_pca.m`, `standardisedata.m` | `src/data.jl` |
+| `utils/analysis/*`, `padGamma.m` | `src/state_statistics.jl` |
+| `embeddata.m`, `highdim_pca.m`, `standardisedata.m` | `src/preprocessing.jl` |
 | `downsampledata.m`, `getactivestates.m` | `downsampledata`, `dropstates!` |
 
 The model and priors follow the toolbox: Gaussian prior N(0, (range/2)²) on

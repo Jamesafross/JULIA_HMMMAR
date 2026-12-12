@@ -365,4 +365,29 @@ end
         @test all(0.7 .< res.burst_rate .< 2.5)
         @test res.stats[1, 1] ≈ mean(res.burst_dur)
     end
+    @testset "beta-burst pipeline: bad regions do not stop the others" begin
+        fs = 100; n = 60 * fs
+        rng = MersenneTwister(5)
+        t = (0:(n - 1)) ./ fs
+        good = randn(rng, n)
+        data = vcat(good', zeros(1, n), [NaN; randn(rng, n - 1)]', sin.(2pi * 20 .* t)')
+        res = hmm_burst_detect_and_stats(data, fs; verbose = false, seed = 1)
+        @test res.failed == [false, true, true, false]
+        @test res.failure_reason[2] == "data are constant"
+        @test occursin("NaN", res.failure_reason[3])
+        @test res.failure_reason[1] == "" && res.failure_reason[4] == ""
+        @test isfinite(res.burst_dur[1]) && res.n_states[1] > 1
+        @test all(isnan, res.burst_dur[2:3]) && res.hmm[2] === nothing
+        # a pure rhythm has no bursts: the HMM keeps one state and that is
+        # reported as collapsed, not as a failure
+        @test res.collapsed[4] && res.n_states[4] == 1 && isnan(res.burst_dur[4])
+        @test res.stats[1, 1] ≈ res.burst_dur[1]
+
+        # an error inside the HMM fit is caught per region, with its message
+        res = hmm_burst_detect_and_stats(good', fs; verbose = false,
+                                         hmm_options = (cyc = 0,))
+        @test res.failed == [true]
+        @test occursin("cyc must be at least 1", res.failure_reason[1])
+        @test all(isnan, res.stats)
+    end
 end

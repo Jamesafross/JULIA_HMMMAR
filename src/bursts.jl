@@ -164,11 +164,15 @@ Returns a NamedTuple with:
   them). `stats[:, 1:2]` is the 4 × 2 matrix of the MATLAB function.
 - per region: `burst_dur`, `burst_rate`, `burst_amp`, `burst_interval`,
   `corr_vals`, `burst_state`, `burst_fo` (fraction of time in bursts),
-  `n_states` (states left after `dropstates`) and `collapsed` (regions whose
-  HMM ended with one state; their statistics are `NaN` and are left out of
-  `stats`);
-- `burst_mask` (regions × time), `Gamma` and `hmm` per region, `envelope`
-  (regions × time), `fs` (the downsampled rate) and `T` (the dummy trials).
+  `n_states` (states left after `dropstates`), `collapsed` (regions whose
+  HMM ended with one state) and `failed` with `failure_reason` (regions that
+  could not be analysed: NaN/Inf or constant data, or an error while fitting;
+  the reason is `""` for the others). Collapsed and failed regions get `NaN`
+  statistics and are left out of `stats`, so one bad region never stops the
+  others from being analysed;
+- `burst_mask` (regions × time), `Gamma` and `hmm` per region (an empty
+  matrix and `nothing` for failed regions), `envelope` (regions × time),
+  `fs` (the downsampled rate) and `T` (the dummy trials).
 
 Other keyword arguments: `regions` (subset of rows to analyse), `seed` (for
 reproducible initialisation; each region uses `seed + region`),
@@ -181,31 +185,56 @@ function hmm_burst_detect_and_stats(data::AbstractMatrix, fs::Real;
         regions = axes(data, 1), seed::Integer = 1, threaded::Bool = true,
         verbose::Bool = true, hmm_options::NamedTuple = NamedTuple())
     X = Matrix{Float64}(transpose(data[regions, :]))      # time × regions
-    bad = findall(r -> !all(isfinite, view(X, :, r)), axes(X, 2))
-    isempty(bad) || throw(ArgumentError(
-        "regions $(collect(regions)[bad]) contain NaN or Inf values"))
-    flat = findall(r -> std(view(X, :, r)) == 0, axes(X, 2))
-    isempty(flat) || throw(ArgumentError("regions $(collect(regions)[flat]) are constant"))
-    Xd, _ = downsampledata(X, [size(X, 1)], new_fs, fs)
-    n, nreg = size(Xd)
+    regs = collect(regions)
+    nreg = size(X, 2)
+    failure_reason = fill("", nreg)
+    for r in 1:nreg
+        x = view(X, :, r)
+        if !all(isfinite, x)
+            failure_reason[r] = "data contain NaN or Inf values"
+        elseif std(x) == 0
+            failure_reason[r] = "data are constant"
+        end
+    end
+    # Downsample only the usable regions (NaN would spread through the filter).
+    usable = findall(isempty, failure_reason)
+    Xd = zeros(ceil(Int, size(X, 1) * new_fs / fs - 1e-9), nreg)
+    if !isempty(usable)
+        Xd[:, usable], _ = downsampledata(X[:, usable], [size(X, 1)], new_fs, fs)
+    end
+    n = size(Xd, 1)
     span = 2 * lags
     Tcat = dummy_trials(n, round(Int, trial_length * new_fs), span + 2)
 
-    hmms = Vector{HMM}(undef, nreg)
-    Gammas = Vector{Matrix{Float64}}(undef, nreg)
+    hmms = Vector{Union{HMM, Nothing}}(nothing, nreg)
+    Gammas = [zeros(n, 0) for _ in 1:nreg]
     envs = zeros(nreg, n)
-    xs = [zscore(Xd[:, r]) for r in 1:nreg]
-    regs = collect(regions)
+    n_states = zeros(Int, nreg)
 
     fit_region = function (r)
+        isempty(failure_reason[r]) || return
         verbose && println("Calculating HMM output for region $(regs[r])")
-        hmm, Gamma = hmmmar(xs[r], Tcat; K, standardise = true, Fs = new_fs,
-                            embeddedlags = -lags:lags, zeromean = true, covtype = :full,
-                            dropstates = true, DirichletDiag,
-                            rng = MersenneTwister(seed + regs[r]), hmm_options...)
-        hmms[r] = hmm
-        Gammas[r] = padGamma(Gamma, Tcat, hmm)
-        envs[r, :] .= band_envelope(xs[r], new_fs; band)
+        try
+            x = Xd[:, r]
+            std(x) > 0 || error("data are constant after downsampling")
+            x = zscore(x)
+            hmm, Gamma = hmmmar(x, Tcat; K, standardise = true, Fs = new_fs,
+                                embeddedlags = -lags:lags, zeromean = true, covtype = :full,
+                                dropstates = true, DirichletDiag,
+                                rng = MersenneTwister(seed + regs[r]), hmm_options...)
+            all(isfinite, Gamma) || error("the HMM state probabilities contain NaN")
+            envelope = band_envelope(x, new_fs; band)
+            hmms[r] = hmm
+            n_states[r] = hmm.K
+            Gammas[r] = padGamma(Gamma, Tcat, hmm)
+            envs[r, :] .= envelope
+        catch e
+            e isa InterruptException && rethrow()
+            # Keep the other regions going; the reason is reported per region.
+            failure_reason[r] = "HMM error: " * sprint(showerror, e)
+            verbose && println("Region $(regs[r]): ", failure_reason[r])
+        end
+        return
     end
     if threaded && Threads.nthreads() > 1
         Threads.@threads for r in 1:nreg
@@ -214,6 +243,7 @@ function hmm_burst_detect_and_stats(data::AbstractMatrix, fs::Real;
     else
         foreach(fit_region, 1:nreg)
     end
+    failed = .!isempty.(failure_reason)
 
     burst_dur = fill(NaN, nreg); burst_rate = fill(NaN, nreg)
     burst_amp = fill(NaN, nreg); burst_interval = fill(NaN, nreg)
@@ -221,6 +251,7 @@ function hmm_burst_detect_and_stats(data::AbstractMatrix, fs::Real;
     burst_mask = falses(nreg, n)
     burst_fo = fill(NaN, nreg); collapsed = falses(nreg)
     for r in 1:nreg
+        failed[r] && continue
         G = Gammas[r]; env = envs[r, :]
         if size(G, 2) == 1
             # dropstates left a single state: there is nothing to call a burst
@@ -250,6 +281,6 @@ function hmm_burst_detect_and_stats(data::AbstractMatrix, fs::Real;
     return (; stats, stat_rows = (:mean, :std, :skewness, :kurtosis),
             stat_cols = (:duration_ms, :rate_per_s, :amplitude, :interval_ms),
             burst_dur, burst_rate, burst_amp, burst_interval, corr_vals, burst_state,
-            burst_fo, n_states = [h.K for h in hmms], collapsed, burst_mask, Gamma = Gammas, hmm = hmms, envelope = envs,
+            burst_fo, n_states, collapsed, failed, failure_reason, burst_mask, Gamma = Gammas, hmm = hmms, envelope = envs,
             fs = Float64(new_fs), T = Tcat, regions = regs)
 end

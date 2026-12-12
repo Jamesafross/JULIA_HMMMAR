@@ -13,18 +13,22 @@ to `fs_new` Hz with an anti-aliasing polyphase filter (downsampledata.m,
 which uses MATLAB's `resample`). New segment lengths are `ceil(T * fs_new / fs_data)`.
 """
 function downsampledata(X::AbstractMatrix, T, fs_new::Real, fs_data::Real)
-    Tv = T isa Integer ? [T] : collect(Int, T)
-    fs_new == fs_data && return Matrix{Float64}(X), Tv
+    old_lengths = T isa Integer ? [T] : collect(Int, T)
+    fs_new == fs_data && return Matrix{Float64}(X), old_lengths
     rate = rationalize(fs_new / fs_data; tol = 1e-12)
-    Tnew = [ceil(Int, t * fs_new / fs_data - 1e-9) for t in Tv]
-    Xnew = zeros(sum(Tnew), size(X, 2))
-    for (r1, r2) in zip(segment_ranges(Tv), segment_ranges(Tnew)), c in axes(X, 2)
-        y = resample(Vector{Float64}(X[r1, c]), rate)
-        n = min(length(y), length(r2))
-        Xnew[r2[1:n], c] .= y[1:n]
-        n < length(r2) && (Xnew[r2[(n + 1):end], c] .= y[end])
+    new_lengths = [ceil(Int, t * fs_new / fs_data - 1e-9) for t in old_lengths]
+    Xnew = zeros(sum(new_lengths), size(X, 2))
+    for (old_rows, new_rows) in zip(segment_ranges(old_lengths), segment_ranges(new_lengths)),
+        channel in axes(X, 2)
+        resampled = resample(Vector{Float64}(X[old_rows, channel]), rate)
+        n_copied = min(length(resampled), length(new_rows))
+        Xnew[new_rows[1:n_copied], channel] .= resampled[1:n_copied]
+        # If resampling came out a sample short, repeat the last value.
+        if n_copied < length(new_rows)
+            Xnew[new_rows[(n_copied + 1):end], channel] .= resampled[end]
+        end
     end
-    return Xnew, Tnew
+    return Xnew, new_lengths
 end
 
 """
@@ -38,8 +42,8 @@ its peak value at the Nyquist frequency.
 function cwt_frequencies(fs::Real; voices_per_octave::Integer = 10, omega0::Real = 6,
                          fmin::Real = 2 * fs / 1000)
     fmax = omega0 / (omega0 + sqrt(2 * log(2))) * fs / 2
-    nf = floor(Int, voices_per_octave * log2(fmax / fmin)) + 1
-    return [fmax * 2.0^(-k / voices_per_octave) for k in 0:(nf - 1)]
+    n_freqs = floor(Int, voices_per_octave * log2(fmax / fmin)) + 1
+    return [fmax * 2.0^(-k / voices_per_octave) for k in 0:(n_freqs - 1)]
 end
 
 """
@@ -53,18 +57,17 @@ symmetrically at both ends to reduce edge effects.
 function cwt_morlet(x::AbstractVector, fs::Real, freqs::AbstractVector; omega0::Real = 6)
     n = length(x)
     pad = min(n ÷ 2, n - 1)
-    xe = vcat(reverse(x[1:pad]), x, reverse(x[(n - pad + 1):n]))
-    N = length(xe)
-    Xf = fft(Vector{Float64}(xe))
-    w = 2pi .* fftfreq(N, fs)
-    W = zeros(ComplexF64, length(freqs), n)
-    psi = zeros(N)
+    extended = vcat(reverse(x[1:pad]), x, reverse(x[(n - pad + 1):n]))
+    spectrum = fft(Vector{Float64}(extended))
+    angular_freqs = 2pi .* fftfreq(length(extended), fs)
+    coefficients = zeros(ComplexF64, length(freqs), n)
+    wavelet = zeros(length(extended))   # the wavelet in the frequency domain
     for (i, f) in enumerate(freqs)
-        s = omega0 / (2pi * f)
-        @. psi = ifelse(w > 0, 2 * exp(-(s * w - omega0)^2 / 2), 0.0)
-        W[i, :] .= ifft(Xf .* psi)[(pad + 1):(pad + n)]
+        scale = omega0 / (2pi * f)
+        @. wavelet = ifelse(angular_freqs > 0, 2 * exp(-(scale * angular_freqs - omega0)^2 / 2), 0.0)
+        coefficients[i, :] .= ifft(spectrum .* wavelet)[(pad + 1):(pad + n)]
     end
-    return W
+    return coefficients
 end
 
 """
@@ -80,59 +83,68 @@ function band_envelope(x::AbstractVector, fs::Real; band = (13, 30))
     return vec(mean(abs.(cwt_morlet(x, fs, freqs)); dims = 1))
 end
 
+"""`x` centred and scaled to unit standard deviation."""
 zscore(x::AbstractVector) = (x .- mean(x)) ./ std(x)
 
 """Sample skewness, biased (MATLAB `skewness(x)`)."""
 function skewness(x::AbstractVector)
-    m = mean(x); d = x .- m
-    return mean(d .^ 3) / mean(d .^ 2)^1.5
+    deviations = x .- mean(x)
+    return mean(deviations .^ 3) / mean(deviations .^ 2)^1.5
 end
 
 """Sample kurtosis, biased and not excess (MATLAB `kurtosis(x)`, 3 for a Gaussian)."""
 function kurtosis(x::AbstractVector)
-    m = mean(x); d = x .- m
-    return mean(d .^ 4) / mean(d .^ 2)^2
+    deviations = x .- mean(x)
+    return mean(deviations .^ 4) / mean(deviations .^ 2)^2
 end
 
 """Mean, standard deviation, skewness and kurtosis of the finite values of x."""
 function moment_stats(x::AbstractVector)
-    v = filter(isfinite, x)
-    isempty(v) && return fill(NaN, 4)
-    length(v) == 1 && return [v[1], NaN, NaN, NaN]
-    return [mean(v), std(v), skewness(v), kurtosis(v)]
+    finite = filter(isfinite, x)
+    isempty(finite) && return fill(NaN, 4)
+    length(finite) == 1 && return [finite[1], NaN, NaN, NaN]
+    return [mean(finite), std(finite), skewness(finite), kurtosis(finite)]
 end
 
 """
-Split `n` samples into dummy trials of `len` samples (the "temporally local
-variance normalisation" trick). A remainder too short to embed is merged
-into the previous trial.
+    dummy_trials(n, trial_length, min_length) -> Vector{Int}
+
+Split `n` samples into dummy trials of `trial_length` samples (the
+"temporally local variance normalisation" trick). A remainder shorter than
+`min_length` (too short to embed) is merged into the previous trial.
 """
-function dummy_trials(n::Integer, len::Integer, minlen::Integer)
-    nfull = n ÷ len
-    T = fill(len, nfull)
-    rem_ = n - nfull * len
-    if rem_ > 0
-        if rem_ >= minlen || isempty(T)
-            push!(T, rem_)
+function dummy_trials(n::Integer, trial_length::Integer, min_length::Integer)
+    n_full = n ÷ trial_length
+    T = fill(trial_length, n_full)
+    remainder = n - n_full * trial_length
+    if remainder > 0
+        if remainder >= min_length || isempty(T)
+            push!(T, remainder)
         else
-            T[end] += rem_
+            T[end] += remainder
         end
     end
     return T
 end
 
-"""Peak envelope value of each burst, following the MATLAB pipeline."""
+"""
+    burst_amplitudes(mask, envelope) -> Vector{Float64}
+
+Peak envelope value of each burst, following the MATLAB pipeline: bursts
+are the runs of `true` in `mask`, and runs cut off by the start or end of
+the recording are left out.
+"""
 function burst_amplitudes(mask::AbstractVector{Bool}, envelope::AbstractVector)
-    d = diff(Int.(mask))
-    starts = findall(==(1), d)
-    ends = findall(==(-1), d)
+    changes = diff(Int.(mask))
+    starts = findall(==(1), changes)
+    ends = findall(==(-1), changes)
     (isempty(starts) || isempty(ends)) && return Float64[]
-    starts[1] > ends[1] && popfirst!(ends)
+    starts[1] > ends[1] && popfirst!(ends)   # a burst already going at the start
     (isempty(starts) || isempty(ends)) && return Float64[]
-    starts[end] > ends[end] && pop!(starts)
-    m = min(length(starts), length(ends))
-    benv = envelope .* mask
-    return [maximum(view(benv, starts[b]:ends[b])) for b in 1:m]
+    starts[end] > ends[end] && pop!(starts)   # a burst still going at the end
+    n_bursts = min(length(starts), length(ends))
+    burst_envelope = envelope .* mask
+    return [maximum(view(burst_envelope, starts[b]:ends[b])) for b in 1:n_bursts]
 end
 
 """
@@ -185,10 +197,10 @@ function hmm_burst_detect_and_stats(data::AbstractMatrix, fs::Real;
         regions = axes(data, 1), seed::Integer = 1, threaded::Bool = true,
         verbose::Bool = true, hmm_options::NamedTuple = NamedTuple())
     X = Matrix{Float64}(transpose(data[regions, :]))      # time × regions
-    regs = collect(regions)
-    nreg = size(X, 2)
-    failure_reason = fill("", nreg)
-    for r in 1:nreg
+    region_ids = collect(regions)
+    n_regions = size(X, 2)
+    failure_reason = fill("", n_regions)
+    for r in 1:n_regions
         x = view(X, :, r)
         if !all(isfinite, x)
             failure_reason[r] = "data contain NaN or Inf values"
@@ -198,82 +210,89 @@ function hmm_burst_detect_and_stats(data::AbstractMatrix, fs::Real;
     end
     # Downsample only the usable regions (NaN would spread through the filter).
     usable = findall(isempty, failure_reason)
-    Xd = zeros(ceil(Int, size(X, 1) * new_fs / fs - 1e-9), nreg)
+    downsampled = zeros(ceil(Int, size(X, 1) * new_fs / fs - 1e-9), n_regions)
     if !isempty(usable)
-        Xd[:, usable], _ = downsampledata(X[:, usable], [size(X, 1)], new_fs, fs)
+        downsampled[:, usable], _ = downsampledata(X[:, usable], [size(X, 1)], new_fs, fs)
     end
-    n = size(Xd, 1)
-    span = 2 * lags
-    Tcat = dummy_trials(n, round(Int, trial_length * new_fs), span + 2)
+    n = size(downsampled, 1)
+    embedding_span = 2 * lags
+    Tcat = dummy_trials(n, round(Int, trial_length * new_fs), embedding_span + 2)
 
-    hmms = Vector{Union{HMM, Nothing}}(nothing, nreg)
-    Gammas = [zeros(n, 0) for _ in 1:nreg]
-    envs = zeros(nreg, n)
-    n_states = zeros(Int, nreg)
+    hmms = Vector{Union{HMM, Nothing}}(nothing, n_regions)
+    Gammas = [zeros(n, 0) for _ in 1:n_regions]
+    envelopes = zeros(n_regions, n)
+    n_states = zeros(Int, n_regions)
 
     fit_region = function (r)
         isempty(failure_reason[r]) || return
-        verbose && println("Calculating HMM output for region $(regs[r])")
+        verbose && println("Calculating HMM output for region $(region_ids[r])")
         try
-            x = Xd[:, r]
+            x = downsampled[:, r]
             std(x) > 0 || error("data are constant after downsampling")
             x = zscore(x)
             hmm, Gamma = hmmmar(x, Tcat; K, standardise = true, Fs = new_fs,
                                 embeddedlags = -lags:lags, zeromean = true, covtype = :full,
                                 dropstates = true, DirichletDiag,
-                                rng = MersenneTwister(seed + regs[r]), hmm_options...)
+                                rng = MersenneTwister(seed + region_ids[r]), hmm_options...)
             all(isfinite, Gamma) || error("the HMM state probabilities contain NaN")
             envelope = band_envelope(x, new_fs; band)
             hmms[r] = hmm
             n_states[r] = hmm.K
             Gammas[r] = padGamma(Gamma, Tcat, hmm)
-            envs[r, :] .= envelope
+            envelopes[r, :] .= envelope
         catch e
             e isa InterruptException && rethrow()
             # Keep the other regions going; the reason is reported per region.
             failure_reason[r] = "HMM error: " * sprint(showerror, e)
-            verbose && println("Region $(regs[r]): ", failure_reason[r])
+            verbose && println("Region $(region_ids[r]): ", failure_reason[r])
         end
         return
     end
     if threaded && Threads.nthreads() > 1
-        Threads.@threads for r in 1:nreg
+        Threads.@threads for r in 1:n_regions
             fit_region(r)
         end
     else
-        foreach(fit_region, 1:nreg)
+        foreach(fit_region, 1:n_regions)
     end
     failed = .!isempty.(failure_reason)
 
-    burst_dur = fill(NaN, nreg); burst_rate = fill(NaN, nreg)
-    burst_amp = fill(NaN, nreg); burst_interval = fill(NaN, nreg)
-    corr_vals = fill(NaN, nreg); burst_state = zeros(Int, nreg)
-    burst_mask = falses(nreg, n)
-    burst_fo = fill(NaN, nreg); collapsed = falses(nreg)
-    for r in 1:nreg
+    burst_dur = fill(NaN, n_regions)
+    burst_rate = fill(NaN, n_regions)
+    burst_amp = fill(NaN, n_regions)
+    burst_interval = fill(NaN, n_regions)
+    corr_vals = fill(NaN, n_regions)
+    burst_state = zeros(Int, n_regions)
+    burst_mask = falses(n_regions, n)
+    burst_fo = fill(NaN, n_regions)
+    collapsed = falses(n_regions)
+    for r in 1:n_regions
         failed[r] && continue
-        G = Gammas[r]; env = envs[r, :]
-        if size(G, 2) == 1
+        Gamma = Gammas[r]
+        envelope = envelopes[r, :]
+        if size(Gamma, 2) == 1
             # dropstates left a single state: there is nothing to call a burst
             collapsed[r] = true
-            verbose && println("Region $(regs[r]): the HMM collapsed to one state; ",
+            verbose && println("Region $(region_ids[r]): the HMM collapsed to one state; ",
                                "its burst statistics are set to NaN")
             continue
         end
-        c = [std(G[:, k]) > 0 ? cor(G[:, k], env) : -Inf for k in axes(G, 2)]
-        bs = argmax(c)
-        burst_state[r] = bs
-        corr_vals[r] = c[bs]
-        mask = G[:, bs] .> gamma_thresh
+        # The burst state is the one whose probability best follows the beta envelope.
+        correlations = [std(Gamma[:, k]) > 0 ? cor(Gamma[:, k], envelope) : -Inf
+                        for k in axes(Gamma, 2)]
+        state = argmax(correlations)
+        burst_state[r] = state
+        corr_vals[r] = correlations[state]
+        mask = Gamma[:, state] .> gamma_thresh
         burst_mask[r, :] .= mask
         burst_fo[r] = mean(mask)
-        lts = getStateLifeTimes(G, [n]; threshold_Gamma = gamma_thresh)[bs]
-        isempty(lts) || (burst_dur[r] = mean(lts) * 1000 / new_fs)
-        burst_rate[r] = length(lts) / (n / new_fs)
-        amps = burst_amplitudes(mask, env)
-        isempty(amps) || (burst_amp[r] = mean(amps))
-        its = getStateIntervalTimes(G, [n]; threshold_Gamma = gamma_thresh)[bs]
-        isempty(its) || (burst_interval[r] = mean(its) * 1000 / new_fs)
+        lifetimes = getStateLifeTimes(Gamma, [n]; threshold_Gamma = gamma_thresh)[state]
+        isempty(lifetimes) || (burst_dur[r] = mean(lifetimes) * 1000 / new_fs)
+        burst_rate[r] = length(lifetimes) / (n / new_fs)
+        amplitudes = burst_amplitudes(mask, envelope)
+        isempty(amplitudes) || (burst_amp[r] = mean(amplitudes))
+        intervals = getStateIntervalTimes(Gamma, [n]; threshold_Gamma = gamma_thresh)[state]
+        isempty(intervals) || (burst_interval[r] = mean(intervals) * 1000 / new_fs)
     end
 
     stats = hcat(moment_stats(burst_dur), moment_stats(burst_rate),
@@ -281,6 +300,7 @@ function hmm_burst_detect_and_stats(data::AbstractMatrix, fs::Real;
     return (; stats, stat_rows = (:mean, :std, :skewness, :kurtosis),
             stat_cols = (:duration_ms, :rate_per_s, :amplitude, :interval_ms),
             burst_dur, burst_rate, burst_amp, burst_interval, corr_vals, burst_state,
-            burst_fo, n_states, collapsed, failed, failure_reason, burst_mask, Gamma = Gammas, hmm = hmms, envelope = envs,
-            fs = Float64(new_fs), T = Tcat, regions = regs)
+            burst_fo, n_states, collapsed, failed, failure_reason, burst_mask,
+            Gamma = Gammas, hmm = hmms, envelope = envelopes,
+            fs = Float64(new_fs), T = Tcat, regions = region_ids)
 end

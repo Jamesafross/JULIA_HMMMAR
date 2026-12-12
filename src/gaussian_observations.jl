@@ -24,15 +24,17 @@ function obs_priors(X::AbstractMatrix, opts::HMMOptions)
 end
 
 """
-    expected_loglik(X, hmm) -> (sum(T) × K) matrix
+    expected_loglik(X, hmm; buffer) -> (sum(T) × K) matrix
 
 E_q[log N(xₜ | μₖ, Λₖ⁻¹)] for every time point and state, including the
-uncertainty in the state mean (the trace term).
+uncertainty in the state mean (the trace term). `buffer` is scratch space
+the size of `X` (see [`scratch_buffer`](@ref)); pass one to avoid allocating
+it on every call.
 """
-function expected_loglik(X::AbstractMatrix, hmm::HMM)
+function expected_loglik(X::AbstractMatrix, hmm::HMM; buffer::Matrix{Float64} = scratch_buffer(X))
     n, d = size(X)
     loglik = zeros(n, hmm.K)
-    centred = Matrix{Float64}(undef, n, d)
+    centred = buffer
     for k in 1:hmm.K
         precision = state_precision(hmm, k)
         Lam = expected_precision(precision)
@@ -73,30 +75,47 @@ function update_means!(hmm::HMM, X::AbstractMatrix, Gamma::AbstractMatrix)
 end
 
 """
-    expected_scatter(hmm, X, state_probs, k) -> Matrix
+    scratch_buffer(X) -> Matrix{Float64}
+
+Uninitialised scratch space the size of `X`. The training loop makes one
+and reuses it in every cycle, so the large temporary matrices of the E- and
+M-steps are not allocated (and garbage collected) again each time. This
+does not change any result.
+"""
+scratch_buffer(X::AbstractMatrix) = Matrix{Float64}(undef, size(X))
+
+"""
+    expected_scatter(hmm, X, state_probs, k; buffer) -> Matrix
 
 Expected weighted scatter Σₜ γₜ E[(xₜ - μₖ)(xₜ - μₖ)'] of the data around
-state k's mean, where γₜ = `state_probs`.
+state k's mean, where γₜ = `state_probs`. `buffer` is scratch space the size
+of `X`.
 """
-function expected_scatter(hmm::HMM, X::AbstractMatrix, state_probs::AbstractVector, k::Integer)
+function expected_scatter(hmm::HMM, X::AbstractMatrix, state_probs::AbstractVector, k::Integer;
+                          buffer::Matrix{Float64} = scratch_buffer(X))
     state = hmm.state[k]
     # Σₜ γₜ yₜyₜ' = W'W with W = diag(√γ) Y, computed as a symmetric rank-k update.
-    W = (X .- transpose(state.mean_mu)) .* sqrt.(max.(state_probs, 0.0))
+    W = buffer
+    W .= (X .- transpose(state.mean_mu)) .* sqrt.(max.(state_probs, 0.0))
     scatter = Matrix(Symmetric(BLAS.syrk('U', 'T', 1.0, W), :U))
     scatter .+= sum(state_probs) .* state.mean_S   # uncertainty in the mean
     return (scatter + scatter') / 2
 end
 
-"""Update q(Λ) given q(μ) and the state probabilities (updateOmega.m)."""
-function update_precisions!(hmm::HMM, X::AbstractMatrix, Gamma::AbstractMatrix)
+"""
+Update q(Λ) given q(μ) and the state probabilities (updateOmega.m).
+`buffer` is scratch space the size of `X`.
+"""
+function update_precisions!(hmm::HMM, X::AbstractMatrix, Gamma::AbstractMatrix;
+                            buffer::Matrix{Float64} = scratch_buffer(X))
     prior = hmm.prior_Omega
     if isshared(hmm.train)
-        scatter = sum(expected_scatter(hmm, X, view(Gamma, :, k), k) for k in 1:hmm.K)
+        scatter = sum(expected_scatter(hmm, X, view(Gamma, :, k), k; buffer) for k in 1:hmm.K)
         hmm.Omega = precision_posterior(prior, scatter, sum(Gamma))
     else
         for k in 1:hmm.K
             state_probs = view(Gamma, :, k)
-            scatter = expected_scatter(hmm, X, state_probs, k)
+            scatter = expected_scatter(hmm, X, state_probs, k; buffer)
             hmm.state[k].Omega = precision_posterior(prior, scatter, sum(state_probs))
         end
     end
@@ -114,19 +133,25 @@ precision_posterior(prior::WishartPosterior, scatter, n_points) =
 precision_posterior(prior::GammaPosterior, scatter, n_points) =
     GammaPosterior(prior.shape + 0.5 * n_points, prior.rate .+ 0.5 .* diag(scatter))
 
-"""Variational M-step for the observation model: means, then precisions."""
-function obsupdate!(hmm::HMM, X::AbstractMatrix, Gamma::AbstractMatrix)
+"""
+Variational M-step for the observation model: means, then precisions.
+`buffer` is scratch space the size of `X`.
+"""
+function obsupdate!(hmm::HMM, X::AbstractMatrix, Gamma::AbstractMatrix;
+                    buffer::Matrix{Float64} = scratch_buffer(X))
     update_means!(hmm, X, Gamma)
-    update_precisions!(hmm, X, Gamma)
+    update_precisions!(hmm, X, Gamma; buffer)
     return hmm
 end
 
 """
 Initialise the observation model from state probabilities `Gamma` (e.g. a
 random initial state time course): set the means to their weighted averages,
-then run two rounds of the variational updates.
+then run two rounds of the variational updates. `buffer` is scratch space
+the size of `X`.
 """
-function obsinit!(hmm::HMM, X::AbstractMatrix, Gamma::AbstractMatrix)
+function obsinit!(hmm::HMM, X::AbstractMatrix, Gamma::AbstractMatrix;
+                  buffer::Matrix{Float64} = scratch_buffer(X))
     d = hmm.ndim
     for k in 1:hmm.K
         state_probs = view(Gamma, :, k)
@@ -134,9 +159,9 @@ function obsinit!(hmm::HMM, X::AbstractMatrix, Gamma::AbstractMatrix)
                         vec(transpose(X) * state_probs) ./ max(sum(state_probs), eps())
         hmm.state[k] = GaussianState(weighted_mean, zeros(d, d), nothing)
     end
-    update_precisions!(hmm, X, Gamma)
-    obsupdate!(hmm, X, Gamma)
-    obsupdate!(hmm, X, Gamma)
+    update_precisions!(hmm, X, Gamma; buffer)
+    obsupdate!(hmm, X, Gamma; buffer)
+    obsupdate!(hmm, X, Gamma; buffer)
     return hmm
 end
 

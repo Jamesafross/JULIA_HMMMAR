@@ -3,7 +3,27 @@
 # and the Viterbi algorithm (most probable state sequence).
 
 """
-    forward_backward(logB, Pt, pit; keep_xi = false) -> (Gamma, Xisum, logZ, Xi)
+    ForwardBackwardWork(max_length, K)
+
+Scratch arrays for [`forward_backward`](@ref), big enough for segments of up
+to `max_length` time points. The E-step makes one and reuses it for every
+segment, instead of allocating these arrays again for each segment.
+"""
+struct ForwardBackwardWork
+    likelihood::Matrix{Float64}   # K × n
+    alpha::Matrix{Float64}        # K × n
+    beta::Matrix{Float64}         # K × n
+    log_scale::Vector{Float64}
+    normaliser::Vector{Float64}
+    next_term::Vector{Float64}    # K
+end
+ForwardBackwardWork(max_length::Integer, K::Integer) =
+    ForwardBackwardWork(Matrix{Float64}(undef, K, max_length), Matrix{Float64}(undef, K, max_length),
+                        Matrix{Float64}(undef, K, max_length), Vector{Float64}(undef, max_length),
+                        Vector{Float64}(undef, max_length), Vector{Float64}(undef, K))
+
+"""
+    forward_backward(logB, Pt, pit; keep_xi = false, Gamma, work) -> (Gamma, Xisum, logZ, Xi)
 
 Forward-backward recursions for one segment of `n` time points and `K`
 states.
@@ -13,6 +33,9 @@ states.
 - `Pt`: (K × K) transition weights and `pit`: initial-state weights. They
   need not be normalised: in variational Bayes they are exp(E[log P]) and
   exp(E[log Pi]).
+- `Gamma`: optional (n × K) array to write the state probabilities into
+  (e.g. a view of the full Γ), and `work`: optional
+  [`ForwardBackwardWork`](@ref) scratch arrays. Both only save allocations.
 
 Returns
 - `Gamma`: (n × K) state probabilities,
@@ -23,24 +46,33 @@ Returns
   `keep_xi`, otherwise `nothing`.
 """
 function forward_backward(logB::AbstractMatrix, Pt::AbstractMatrix, pit::AbstractVector;
-                          keep_xi::Bool = false)
+                          keep_xi::Bool = false,
+                          Gamma::AbstractMatrix = Matrix{Float64}(undef, size(logB)),
+                          work::ForwardBackwardWork = ForwardBackwardWork(size(logB)...))
     n, K = size(logB)
     # Arrays are K × n (one column per time point) and the loops are written
     # out by hand: K is small, so BLAS calls and row views would dominate.
 
     # Likelihoods, scaled per time point by their largest value to avoid
     # underflow; the scale is added back into logZ at the end.
-    log_scale = vec(maximum(logB; dims = 2))
-    likelihood = Matrix{Float64}(undef, K, n)
-    @inbounds for t in 1:n, k in 1:K
-        likelihood[k, t] = exp(logB[t, k] - log_scale[t])
+    log_scale = view(work.log_scale, 1:n)
+    likelihood = view(work.likelihood, :, 1:n)
+    @inbounds for t in 1:n
+        largest = -Inf
+        for k in 1:K
+            largest = max(largest, logB[t, k])
+        end
+        log_scale[t] = largest
+        for k in 1:K
+            likelihood[k, t] = exp(logB[t, k] - largest)
+        end
     end
     P = Matrix{Float64}(Pt)
 
     # Forward pass: alpha[:, t] = p(state at t | data up to t), and
     # normaliser[t] = p(data at t | data before t) (up to the scaling above).
-    alpha = Matrix{Float64}(undef, K, n)
-    normaliser = Vector{Float64}(undef, n)
+    alpha = view(work.alpha, :, 1:n)
+    normaliser = view(work.normaliser, 1:n)
     @inbounds begin
         total = 0.0
         for k in 1:K
@@ -69,8 +101,8 @@ function forward_backward(logB::AbstractMatrix, Pt::AbstractMatrix, pit::Abstrac
     end
 
     # Backward pass, accumulating the expected transition counts as we go.
-    beta = Matrix{Float64}(undef, K, n)
-    next_term = Vector{Float64}(undef, K)   # likelihood × beta at t + 1
+    beta = view(work.beta, :, 1:n)
+    next_term = work.next_term   # likelihood × beta at t + 1
     Xisum = zeros(K, K)
     Xi = keep_xi ? zeros(n - 1, K, K) : nothing
     @inbounds begin
@@ -102,7 +134,6 @@ function forward_backward(logB::AbstractMatrix, Pt::AbstractMatrix, pit::Abstrac
     end
 
     # State probabilities: alpha × beta, normalised at each time point.
-    Gamma = Matrix{Float64}(undef, n, K)
     @inbounds for t in 1:n
         total = 0.0
         for k in 1:K

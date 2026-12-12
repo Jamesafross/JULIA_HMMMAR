@@ -19,14 +19,16 @@ function new_hmm(X::AbstractMatrix, opts::HMMOptions)
 end
 
 """
-    hsinference(X, T, hmm; keep_xi = false)
+    hsinference(X, T, hmm; keep_xi = false, buffer)
 
 Variational E-step (hsinference.m): forward-backward on every segment with
 expected log-likelihoods and exp(E[log P]), exp(E[log Pi]).
 Returns `(Gamma, Xisum, logZ, Xi)` with `logZ` summed over segments.
+`buffer` is scratch space the size of `X` (see [`scratch_buffer`](@ref)).
 """
-function hsinference(X::AbstractMatrix, T, hmm::HMM; keep_xi::Bool = false)
-    loglik = expected_loglik(X, hmm)
+function hsinference(X::AbstractMatrix, T, hmm::HMM; keep_xi::Bool = false,
+                     buffer::Matrix{Float64} = scratch_buffer(X))
+    loglik = expected_loglik(X, hmm; buffer)
     transition_weights = exp.(expected_log_dirichlet_rows(hmm.Dir2d_alpha))
     initial_weights = exp.(expected_log_dirichlet(hmm.Dir_alpha))
     K = hmm.K
@@ -34,10 +36,11 @@ function hsinference(X::AbstractMatrix, T, hmm::HMM; keep_xi::Bool = false)
     Xisum = zeros(K, K)
     segment_Xis = keep_xi ? Array{Float64, 3}[] : nothing
     logZ = 0.0
+    work = ForwardBackwardWork(maximum(T), K)   # reused by every segment
     for segment in segment_ranges(T)
-        segment_Gamma, segment_Xisum, segment_logZ, segment_Xi =
-            forward_backward(view(loglik, segment, :), transition_weights, initial_weights; keep_xi)
-        Gamma[segment, :] .= segment_Gamma
+        _, segment_Xisum, segment_logZ, segment_Xi =
+            forward_backward(view(loglik, segment, :), transition_weights, initial_weights;
+                             keep_xi, Gamma = view(Gamma, segment, :), work)
         Xisum .+= segment_Xisum
         logZ += segment_logZ
         keep_xi && push!(segment_Xis, segment_Xi)
@@ -96,10 +99,14 @@ function initGamma_random(T, K::Integer, DirichletDiag::Real;
     return Gamma
 end
 
-"""Initialise all posteriors from a state time course `Gamma`."""
-function hmm_from_gamma(X::AbstractMatrix, T, opts::HMMOptions, Gamma::AbstractMatrix)
+"""
+Initialise all posteriors from a state time course `Gamma`. `buffer` is
+scratch space the size of `X`.
+"""
+function hmm_from_gamma(X::AbstractMatrix, T, opts::HMMOptions, Gamma::AbstractMatrix;
+                        buffer::Matrix{Float64} = scratch_buffer(X))
     hmm = new_hmm(X, opts)
-    obsinit!(hmm, X, Gamma)
+    obsinit!(hmm, X, Gamma; buffer)
     hsupdate!(hmm, Gamma, approximate_Xisum(Gamma, T), T)
     return hmm
 end
@@ -126,26 +133,28 @@ function dropstates!(hmm::HMM, active::AbstractVector{Bool})
 end
 
 """
-    hmmtrain!(hmm, X, T; cyc, tol, verbose) -> (Gamma, Xisum, fehist)
+    hmmtrain!(hmm, X, T; cyc, tol, verbose, buffer) -> (Gamma, Xisum, fehist)
 
 Run variational cycles from the current posteriors. Each cycle: E-step,
 free energy, convergence check, then M-step (observation model and Markov
 chain). Stops when the relative change in free energy falls below `tol`.
 The returned `Gamma` always corresponds to the returned posteriors.
+`buffer` is scratch space the size of `X`, reused by every cycle.
 """
 function hmmtrain!(hmm::HMM, X::AbstractMatrix, T; cyc::Integer = hmm.train.cyc,
-                   tol::Real = hmm.train.tol, verbose::Bool = hmm.train.verbose)
+                   tol::Real = hmm.train.tol, verbose::Bool = hmm.train.verbose,
+                   buffer::Matrix{Float64} = scratch_buffer(X))
     fehist = Float64[]
     Gamma = Xisum = nothing
     for cycle in 1:cyc
-        Gamma, Xisum, logZ, _ = hsinference(X, T, hmm)
+        Gamma, Xisum, logZ, _ = hsinference(X, T, hmm; buffer)
         if hmm.train.dropstates && hmm.K > 1
             active = vec(sum(Gamma; dims = 1)) .> DROPSTATE_THRESHOLD
             if !all(active)
                 verbose && println("cycle $cycle: dropping state(s) $(findall(.!active)), ",
                                    "$(count(active)) left")
                 dropstates!(hmm, active)
-                Gamma, Xisum, logZ, _ = hsinference(X, T, hmm)
+                Gamma, Xisum, logZ, _ = hsinference(X, T, hmm; buffer)
                 # The free energy is not comparable across a change of K.
                 empty!(fehist)
             end
@@ -158,10 +167,10 @@ function hmmtrain!(hmm::HMM, X::AbstractMatrix, T; cyc::Integer = hmm.train.cyc,
         else
             verbose && println("cycle $cycle free energy = $(fehist[end])")
         end
-        obsupdate!(hmm, X, Gamma)
+        obsupdate!(hmm, X, Gamma; buffer)
         hsupdate!(hmm, Gamma, Xisum, T)
         if cycle == cyc
-            Gamma, Xisum, logZ, _ = hsinference(X, T, hmm)
+            Gamma, Xisum, logZ, _ = hsinference(X, T, hmm; buffer)
             push!(fehist, freeenergy(hmm, logZ))
         end
     end
@@ -193,19 +202,22 @@ function hmmmar(X, T, options::HMMOptions)
     opts = checkoptions(options, size(data, 2))
     data, segment_lengths, A, Amean = prepare_data(data, segment_lengths, opts)
     rng = opts.rng
+    buffer = scratch_buffer(data)   # shared by every training cycle below
 
     # As hmmmar_init.m: the random initial state time courses are made
     # sticky in proportion to the segment length, not with DirichletDiag.
     init_stickiness = min(median(segment_lengths) / 10, 500)
     random_start() = hmm_from_gamma(data, segment_lengths, opts,
-                                    initGamma_random(segment_lengths, opts.K, init_stickiness; rng))
+                                    initGamma_random(segment_lengths, opts.K, init_stickiness; rng);
+                                    buffer)
     if opts.initrep > 0 && opts.initcyc > 0 && opts.K > 1
         # Several short runs from random starts; keep the one with the lowest free energy.
         hmm = nothing
         best_free_energy = Inf
         for rep in 1:opts.initrep
             candidate = random_start()
-            _, _, fe = hmmtrain!(candidate, data, segment_lengths; cyc = opts.initcyc, verbose = false)
+            _, _, fe = hmmtrain!(candidate, data, segment_lengths; cyc = opts.initcyc,
+                                 verbose = false, buffer)
             opts.verbose && println("init rep $rep free energy = $(fe[end])")
             if fe[end] < best_free_energy
                 hmm, best_free_energy = candidate, fe[end]
@@ -216,8 +228,8 @@ function hmmmar(X, T, options::HMMOptions)
     end
     hmm.A = A
     hmm.Amean = Amean
-    _, _, fehist = hmmtrain!(hmm, data, segment_lengths)
-    Gamma, _, _, Xi = hsinference(data, segment_lengths, hmm; keep_xi = true)
+    _, _, fehist = hmmtrain!(hmm, data, segment_lengths; buffer)
+    Gamma, _, _, Xi = hsinference(data, segment_lengths, hmm; keep_xi = true, buffer)
     vpath = decode_viterbi(data, segment_lengths, hmm)
     return hmm, Gamma, Xi, vpath, fehist
 end

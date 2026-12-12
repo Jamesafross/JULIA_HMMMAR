@@ -31,7 +31,7 @@ makedocs(
 )
 
 deploydocs(
-    repo      = "github.com/jamesafross/julia_hmmmar.git",
+    repo      = "github.com/Jamesafross/JULIA_HMMMAR.git",
     devbranch = "main",
     push_preview = false,
 )

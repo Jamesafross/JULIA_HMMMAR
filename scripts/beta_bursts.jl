@@ -43,8 +43,10 @@ OUTPUT_PREFIX = splitext(DATA_FILE)[1] * "_bursts"
 # ----------------------------------------------------------------------------
 const FS_NAMES = ("fs", "Fs", "FS", "srate", "sampling_freq", "sampling_frequency", "fsample")
 
-isnumarray(v) = v isa AbstractArray{<:Real} && length(v) > 1
+"""True for a numeric array with more than one value (a candidate data matrix)."""
+is_numeric_array(v) = v isa AbstractArray{<:Real} && length(v) > 1
 
+"""Short description of a variable, e.g. `78 × 174000 Float64`."""
 describe(v) = v isa AbstractArray ? "$(join(size(v), " × ")) $(eltype(v))" : string(typeof(v))
 
 """Pick the data matrix and sampling frequency out of a dictionary of variables."""
@@ -54,7 +56,7 @@ function from_variables(vars::AbstractDict, variable)
         println("  ", rpad(k, 24), describe(v))
     end
     if variable === nothing
-        candidates = [(k, v) for (k, v) in vars if isnumarray(v)]
+        candidates = [(k, v) for (k, v) in vars if is_numeric_array(v)]
         isempty(candidates) && error("no numeric array found in the file")
         variable, _ = candidates[argmax([length(v) for (_, v) in candidates])]
         println("Using the largest numeric array, '$variable'. Pass a variable name as the ",
@@ -106,9 +108,15 @@ function read_data(path::AbstractString; variable = nothing)
     end
 end
 
-function orient(data::AbstractMatrix, transpose_setting)
-    t = transpose_setting === :auto ? size(data, 1) > size(data, 2) : transpose_setting
-    if t
+"""
+    orient_regions_by_time(data, transpose_setting) -> Matrix
+
+The data as regions × time. With `transpose_setting = :auto` the longer
+dimension is taken to be time; `true`/`false` force or skip the transpose.
+"""
+function orient_regions_by_time(data::AbstractMatrix, transpose_setting)
+    needs_transpose = transpose_setting === :auto ? size(data, 1) > size(data, 2) : transpose_setting
+    if needs_transpose
         println("Transposing data from $(size(data)) to regions × time.")
         return permutedims(data)
     end
@@ -118,9 +126,13 @@ end
 # ----------------------------------------------------------------------------
 # Run
 # ----------------------------------------------------------------------------
+"""
+Read the data file, run the burst pipeline, print a summary and save the
+results as CSV and .mat files next to the data.
+"""
 function main()
     data, fs_file = read_data(DATA_FILE; variable = VARIABLE)
-    data = orient(data, TRANSPOSE)
+    data = orient_regions_by_time(data, TRANSPOSE)
     fs = SAMPLING_FREQ === nothing ? fs_file : SAMPLING_FREQ
     fs === nothing && error("sampling frequency not found in the file; pass it as the second argument")
     regions = REGIONS === :all ? axes(data, 1) : REGIONS
@@ -128,48 +140,48 @@ function main()
             size(data, 1), size(data, 2), fs, size(data, 2) / fs, Threads.nthreads())
     size(data, 2) / fs < 10 && @warn "Less than 10 s of data: check the sampling frequency and orientation"
 
-    res = hmm_burst_detect_and_stats(data, fs; new_fs = NEW_FS, trial_length = TRIAL_LENGTH,
+    result = hmm_burst_detect_and_stats(data, fs; new_fs = NEW_FS, trial_length = TRIAL_LENGTH,
                                      lags = LAGS, K = N_STATES, DirichletDiag = DIRICHLET_DIAG,
                                      gamma_thresh = GAMMA_THRESH, band = BETA_BAND,
                                      regions, seed = SEED, verbose = true)
 
     println("\nPer region:")
     @printf("%8s %8s %8s %10s %12s %10s %10s\n", "region", "states", "burst k", "corr", "dur (ms)", "rate (/s)", "in burst")
-    for r in eachindex(res.regions)
-        @printf("%8d %8d %8d %10.3f %12.1f %10.3f %9.1f%%\n", res.regions[r], res.n_states[r],
-                res.burst_state[r], res.corr_vals[r], res.burst_dur[r], res.burst_rate[r],
-                100 * res.burst_fo[r])
+    for r in eachindex(result.regions)
+        @printf("%8d %8d %8d %10.3f %12.1f %10.3f %9.1f%%\n", result.regions[r], result.n_states[r],
+                result.burst_state[r], result.corr_vals[r], result.burst_dur[r], result.burst_rate[r],
+                100 * result.burst_fo[r])
     end
-    nc = count(res.collapsed)
-    nc > 0 && println("\n$nc region(s) collapsed to a single state and are left out of the summary.")
+    n_collapsed = count(result.collapsed)
+    n_collapsed > 0 && println("\n$n_collapsed region(s) collapsed to a single state and are left out of the summary.")
 
     println("\nAcross regions:")
     @printf("%-10s %14s %14s %14s %14s\n", "", "duration(ms)", "rate(/s)", "amplitude", "interval(ms)")
-    for (i, name) in enumerate(res.stat_rows)
-        @printf("%-10s %14.4g %14.4g %14.4g %14.4g\n", name, res.stats[i, :]...)
+    for (i, name) in enumerate(result.stat_rows)
+        @printf("%-10s %14.4g %14.4g %14.4g %14.4g\n", name, result.stats[i, :]...)
     end
 
     # Per-region table and summary statistics as CSV
     header = ["region" "burst_state" "corr_with_envelope" "duration_ms" "rate_per_s" "amplitude" "interval_ms" "fraction_in_burst" "n_states" "collapsed"]
-    rows = hcat(res.regions, res.burst_state, res.corr_vals, res.burst_dur, res.burst_rate,
-                res.burst_amp, res.burst_interval, res.burst_fo, res.n_states, Int.(res.collapsed))
+    rows = hcat(result.regions, result.burst_state, result.corr_vals, result.burst_dur, result.burst_rate,
+                result.burst_amp, result.burst_interval, result.burst_fo, result.n_states, Int.(result.collapsed))
     writedlm(OUTPUT_PREFIX * "_regions.csv", vcat(header, rows), ',')
     writedlm(OUTPUT_PREFIX * "_stats.csv",
              vcat(["statistic" "duration_ms" "rate_per_s" "amplitude" "interval_ms"],
-                  hcat(collect(string.(res.stat_rows)), res.stats)), ',')
+                  hcat(collect(string.(result.stat_rows)), result.stats)), ',')
 
     # Everything, including state time courses, for MATLAB or Python
     out = Dict{String, Any}(
-        "stats" => res.stats, "burst_dur" => res.burst_dur, "burst_rate" => res.burst_rate,
-        "burst_amp" => res.burst_amp, "burst_interval" => res.burst_interval,
-        "corr_vals" => res.corr_vals, "burst_state" => res.burst_state,
-        "burst_fo" => res.burst_fo, "n_states" => res.n_states, "collapsed" => Int.(res.collapsed),
-        "burst_mask" => Matrix{Float64}(res.burst_mask), "envelope" => res.envelope,
-        "fs" => res.fs, "T" => res.T, "regions" => collect(res.regions),
-        "Gamma" => [res.Gamma[r] for r in eachindex(res.Gamma)])
+        "stats" => result.stats, "burst_dur" => result.burst_dur, "burst_rate" => result.burst_rate,
+        "burst_amp" => result.burst_amp, "burst_interval" => result.burst_interval,
+        "corr_vals" => result.corr_vals, "burst_state" => result.burst_state,
+        "burst_fo" => result.burst_fo, "n_states" => result.n_states, "collapsed" => Int.(result.collapsed),
+        "burst_mask" => Matrix{Float64}(result.burst_mask), "envelope" => result.envelope,
+        "fs" => result.fs, "T" => result.T, "regions" => collect(result.regions),
+        "Gamma" => [result.Gamma[r] for r in eachindex(result.Gamma)])
     matwrite(OUTPUT_PREFIX * ".mat", out)
     println("\nSaved $(OUTPUT_PREFIX)_regions.csv, $(OUTPUT_PREFIX)_stats.csv and $(OUTPUT_PREFIX).mat")
-    return res
+    return result
 end
 
-res = main()
+result = main()

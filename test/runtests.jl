@@ -1,3 +1,9 @@
+# Tests for HMMMAR.jl: the forward-backward and Viterbi recursions, the KL
+# divergences, training on simulated data, decoding, time-delay embedding,
+# PCA, the state statistics and the beta-burst pipeline.
+#
+#   julia --project=. -e 'using Pkg; Pkg.test()'
+
 using HMMMAR
 using Test
 using LinearAlgebra, Random, Statistics
@@ -5,19 +11,28 @@ using SpecialFunctions: loggamma
 
 const H = HMMMAR
 
-# Accuracy of a state sequence against the truth, up to relabelling.
+"""Every ordering of the numbers 1 to K."""
 function permutations_of(K)
     K == 1 && return [[1]]
-    out = Vector{Vector{Int}}()
-    for p in permutations_of(K - 1), i in 1:K
-        push!(out, [p[1:(i - 1)]; K; p[i:end]])
+    orderings = Vector{Vector{Int}}()
+    for shorter in permutations_of(K - 1), position in 1:K
+        push!(orderings, [shorter[1:(position - 1)]; K; shorter[position:end]])
     end
-    return out
-end
-function best_accuracy(est, truth, K)
-    maximum(mean(est .== [p[s] for s in truth]) for p in permutations_of(K))
+    return orderings
 end
 
+"""
+Fraction of time points where the estimated state sequence matches the true
+one, under the relabelling of the K states that matches best.
+"""
+function best_accuracy(estimated, truth, K)
+    maximum(mean(estimated .== [relabel[s] for s in truth]) for relabel in permutations_of(K))
+end
+
+"""
+Simulated data from a 3-state, 4-channel Gaussian HMM with sticky
+transitions. Returns `(X, true_path, T, P, means, covs)`.
+"""
 function sim3(; T = fill(1000, 5), seed = 1)
     rng = MersenneTwister(seed)
     P = [0.96 0.02 0.02; 0.02 0.96 0.02; 0.02 0.02 0.96]

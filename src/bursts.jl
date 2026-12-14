@@ -199,50 +199,37 @@ function hmm_burst_detect_and_stats(data::AbstractMatrix, fs::Real;
     X = Matrix{Float64}(transpose(data[regions, :]))      # time × regions
     region_ids = collect(regions)
     n_regions = size(X, 2)
-    failure_reason = fill("", n_regions)
-    for r in 1:n_regions
-        x = view(X, :, r)
-        if !all(isfinite, x)
-            failure_reason[r] = "data contain NaN or Inf values"
-        elseif std(x) == 0
-            failure_reason[r] = "data are constant"
-        end
-    end
+    failure_reason = [data_problem(view(X, :, r)) for r in 1:n_regions]
+
     # Downsample only the usable regions (NaN would spread through the filter).
     usable = findall(isempty, failure_reason)
     downsampled = zeros(ceil(Int, size(X, 1) * new_fs / fs - 1e-9), n_regions)
     if !isempty(usable)
         downsampled[:, usable], _ = downsampledata(X[:, usable], [size(X, 1)], new_fs, fs)
     end
-    n = size(downsampled, 1)
+    n_samples = size(downsampled, 1)
     embedding_span = 2 * lags
-    Tcat = dummy_trials(n, round(Int, trial_length * new_fs), embedding_span + 2)
+    Tcat = dummy_trials(n_samples, round(Int, trial_length * new_fs), embedding_span + 2)
 
+    # Fit one HMM per region (in parallel if asked). A region that fails gets
+    # a failure reason; the others carry on.
     hmms = Vector{Union{HMM, Nothing}}(nothing, n_regions)
-    Gammas = [zeros(n, 0) for _ in 1:n_regions]
-    envelopes = zeros(n_regions, n)
+    Gammas = [zeros(n_samples, 0) for _ in 1:n_regions]
+    envelopes = zeros(n_regions, n_samples)
     n_states = zeros(Int, n_regions)
-
-    fit_region = function (r)
+    function fit_region(r)
         isempty(failure_reason[r]) || return
         verbose && println("Calculating HMM output for region $(region_ids[r])")
         try
-            x = downsampled[:, r]
-            std(x) > 0 || error("data are constant after downsampling")
-            x = zscore(x)
-            hmm, Gamma = hmmmar(x, Tcat; K, standardise = true, Fs = new_fs,
-                                embeddedlags = -lags:lags, zeromean = true, covtype = :full,
-                                dropstates = true, DirichletDiag,
-                                rng = MersenneTwister(seed + region_ids[r]), hmm_options...)
-            all(isfinite, Gamma) || error("the HMM state probabilities contain NaN")
-            envelope = band_envelope(x, new_fs; band)
+            hmm, Gamma, envelope = fit_burst_hmm(downsampled[:, r], Tcat;
+                new_fs, lags, K, DirichletDiag, band,
+                rng = MersenneTwister(seed + region_ids[r]), hmm_options)
             hmms[r] = hmm
             n_states[r] = hmm.K
-            Gammas[r] = padGamma(Gamma, Tcat, hmm)
+            Gammas[r] = Gamma
             envelopes[r, :] .= envelope
         catch e
             e isa InterruptException && rethrow()
-            # Keep the other regions going; the reason is reported per region.
             failure_reason[r] = "HMM error: " * sprint(showerror, e)
             verbose && println("Region $(region_ids[r]): ", failure_reason[r])
         end
@@ -257,42 +244,34 @@ function hmm_burst_detect_and_stats(data::AbstractMatrix, fs::Real;
     end
     failed = .!isempty.(failure_reason)
 
+    # Burst statistics of each region that has a burst state.
     burst_dur = fill(NaN, n_regions)
     burst_rate = fill(NaN, n_regions)
     burst_amp = fill(NaN, n_regions)
     burst_interval = fill(NaN, n_regions)
     corr_vals = fill(NaN, n_regions)
     burst_state = zeros(Int, n_regions)
-    burst_mask = falses(n_regions, n)
+    burst_mask = falses(n_regions, n_samples)
     burst_fo = fill(NaN, n_regions)
     collapsed = falses(n_regions)
     for r in 1:n_regions
         failed[r] && continue
-        Gamma = Gammas[r]
-        envelope = envelopes[r, :]
-        if size(Gamma, 2) == 1
+        if size(Gammas[r], 2) == 1
             # dropstates left a single state: there is nothing to call a burst
             collapsed[r] = true
             verbose && println("Region $(region_ids[r]): the HMM collapsed to one state; ",
                                "its burst statistics are set to NaN")
             continue
         end
-        # The burst state is the one whose probability best follows the beta envelope.
-        correlations = [std(Gamma[:, k]) > 0 ? cor(Gamma[:, k], envelope) : -Inf
-                        for k in axes(Gamma, 2)]
-        state = argmax(correlations)
-        burst_state[r] = state
-        corr_vals[r] = correlations[state]
-        mask = Gamma[:, state] .> gamma_thresh
-        burst_mask[r, :] .= mask
-        burst_fo[r] = mean(mask)
-        lifetimes = getStateLifeTimes(Gamma, [n]; threshold_Gamma = gamma_thresh)[state]
-        isempty(lifetimes) || (burst_dur[r] = mean(lifetimes) * 1000 / new_fs)
-        burst_rate[r] = length(lifetimes) / (n / new_fs)
-        amplitudes = burst_amplitudes(mask, envelope)
-        isempty(amplitudes) || (burst_amp[r] = mean(amplitudes))
-        intervals = getStateIntervalTimes(Gamma, [n]; threshold_Gamma = gamma_thresh)[state]
-        isempty(intervals) || (burst_interval[r] = mean(intervals) * 1000 / new_fs)
+        region = region_burst_stats(Gammas[r], envelopes[r, :], new_fs, gamma_thresh)
+        burst_state[r] = region.state
+        corr_vals[r] = region.correlation
+        burst_mask[r, :] .= region.mask
+        burst_fo[r] = mean(region.mask)
+        burst_dur[r] = region.duration_ms
+        burst_rate[r] = region.rate_per_s
+        burst_amp[r] = region.amplitude
+        burst_interval[r] = region.interval_ms
     end
 
     stats = hcat(moment_stats(burst_dur), moment_stats(burst_rate),
@@ -303,4 +282,64 @@ function hmm_burst_detect_and_stats(data::AbstractMatrix, fs::Real;
             burst_fo, n_states, collapsed, failed, failure_reason, burst_mask,
             Gamma = Gammas, hmm = hmms, envelope = envelopes,
             fs = Float64(new_fs), T = Tcat, regions = region_ids)
+end
+
+"""
+    data_problem(x) -> String
+
+Why one region's raw signal `x` cannot be analysed (NaN/Inf values, or a
+constant signal), or `""` if it is fine.
+"""
+function data_problem(x::AbstractVector)
+    all(isfinite, x) || return "data contain NaN or Inf values"
+    std(x) == 0 && return "data are constant"
+    return ""
+end
+
+"""
+    fit_burst_hmm(x, T; new_fs, lags, K, DirichletDiag, band, rng, hmm_options)
+        -> (hmm, Gamma, envelope)
+
+Steps 3 and 4 of [`hmm_burst_detect_and_stats`](@ref) for one region's
+downsampled signal `x` split into dummy trials `T`: z-score it, fit the
+TDE-HMM, pad Γ back to the full length and compute the beta envelope.
+Throws an error if the signal is constant or the fit gives NaN.
+"""
+function fit_burst_hmm(x::AbstractVector, T; new_fs, lags, K, DirichletDiag, band, rng,
+                       hmm_options::NamedTuple = NamedTuple())
+    std(x) > 0 || error("data are constant after downsampling")
+    x = zscore(x)
+    hmm, Gamma = hmmmar(x, T; K, standardise = true, Fs = new_fs,
+                        embeddedlags = -lags:lags, zeromean = true, covtype = :full,
+                        dropstates = true, DirichletDiag, rng, hmm_options...)
+    all(isfinite, Gamma) || error("the HMM state probabilities contain NaN")
+    envelope = band_envelope(x, new_fs; band)
+    return hmm, padGamma(Gamma, T, hmm), envelope
+end
+
+"""
+    region_burst_stats(Gamma, envelope, fs, gamma_thresh) -> NamedTuple
+
+Steps 5 and 6 of [`hmm_burst_detect_and_stats`](@ref) for one region with at
+least two states: the burst state is the one whose probability correlates
+best with the beta `envelope`, and bursts are where that probability is
+above `gamma_thresh`. Returns the burst `state`, its `correlation` with the
+envelope, the burst `mask` and the mean `duration_ms`, `rate_per_s`,
+`amplitude` and `interval_ms` (`NaN` when there are none).
+"""
+function region_burst_stats(Gamma::AbstractMatrix, envelope::AbstractVector, fs::Real,
+                            gamma_thresh::Real)
+    n_samples = size(Gamma, 1)
+    correlations = [std(Gamma[:, k]) > 0 ? cor(Gamma[:, k], envelope) : -Inf
+                    for k in axes(Gamma, 2)]
+    state = argmax(correlations)
+    mask = Gamma[:, state] .> gamma_thresh
+    lifetimes = getStateLifeTimes(Gamma, [n_samples]; threshold_Gamma = gamma_thresh)[state]
+    amplitudes = burst_amplitudes(mask, envelope)
+    intervals = getStateIntervalTimes(Gamma, [n_samples]; threshold_Gamma = gamma_thresh)[state]
+    return (; state, correlation = correlations[state], mask,
+            duration_ms = isempty(lifetimes) ? NaN : mean(lifetimes) * 1000 / fs,
+            rate_per_s = length(lifetimes) / (n_samples / fs),
+            amplitude = isempty(amplitudes) ? NaN : mean(amplitudes),
+            interval_ms = isempty(intervals) ? NaN : mean(intervals) * 1000 / fs)
 end

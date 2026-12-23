@@ -380,6 +380,14 @@ end
         @test all(0.7 .< res.burst_rate .< 2.5)
         @test res.stats[1, 1] ≈ mean(res.burst_dur)
     end
+    @testset "beta-burst pipeline: a constant offset changes nothing" begin
+        # resampling treats the signal as 0 outside the recording, so an
+        # offset left in would make a step at both ends
+        fs = 500
+        signal = randn(MersenneTwister(6), 1, 30 * fs)
+        stats(data) = hmm_burst_detect_and_stats(data, fs; verbose = false, seed = 1).stats
+        @test isapprox(stats(signal .+ 200), stats(signal); rtol = 1e-6, nans = true)
+    end
     @testset "beta-burst pipeline: bad regions do not stop the others" begin
         fs = 100; n = 60 * fs
         rng = MersenneTwister(5)

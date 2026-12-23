@@ -156,7 +156,7 @@ channel/region.
 
 `data` is (regions × time), sampled at `fs` Hz. For each region:
 
-1. downsample to `new_fs` Hz (default 100) and z-score;
+1. subtract the mean, downsample to `new_fs` Hz (default 100) and z-score;
 2. split into dummy trials of `trial_length` seconds (default 4), so that
    standardisation is local in time;
 3. fit an HMM with `K` states (default 3) on the time-delay embedded signal
@@ -201,7 +201,10 @@ function hmm_burst_detect_and_stats(data::AbstractMatrix, fs::Real;
     n_regions = size(X, 2)
     failure_reason = [data_problem(view(X, :, r)) for r in 1:n_regions]
 
-    # Downsample only the usable regions (NaN would spread through the filter).
+    # Downsample only the usable regions (NaN would spread through the filter),
+    # with their mean removed: the filter treats the signal as 0 outside the
+    # recording, so a large mean would make a step at both ends.
+    X .-= mean(X; dims = 1)
     usable = findall(isempty, failure_reason)
     downsampled = zeros(ceil(Int, size(X, 1) * new_fs / fs - 1e-9), n_regions)
     if !isempty(usable)
